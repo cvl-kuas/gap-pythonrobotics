@@ -9,6 +9,7 @@ Copyright (c) 2016 - now Atsushi Sakai and other contributors):
 - ``PathPlanning/DepthFirstSearch/depth_first_search.py``
 - ``PathPlanning/GreedyBestFirstSearch/greedy_best_first_search.py``
 - ``PathPlanning/BidirectionalAStar/bidirectional_a_star.py``
+- ``PathPlanning/BidirectionalBreadthFirstSearch/bidirectional_breadth_first_search.py``
 - ``PathPlanning/ThetaStar/theta_star.py``
 - ``PathPlanning/PotentialFieldPlanning/potential_field_planning.py``
 
@@ -163,6 +164,40 @@ def bidirectional_a_star(grid: Grid, start, goal, *, connectivity=8):
                     tie += 1
                     h = math.hypot(nxt[0] - target[0], nxt[1] - target[1])
                     heapq.heappush(heaps[side], (cost + h, tie, nxt))
+    return None, len(closed[0]) + len(closed[1])
+
+
+def bidirectional_breadth_first(grid: Grid, start, goal, *, connectivity=8):
+    """Breadth-first search grown from both ends, one cell per side per round.
+
+    Same expansion order as upstream, so the same path comes back. The join
+    is the first cell one side pops that the other has already popped;
+    upstream's path lists that cell twice, here it appears once.
+    """
+    motions = _motions(connectivity)
+    parents = ({start: None}, {goal: None})
+    queues = (deque([start]), deque([goal]))
+    closed = (set(), set())
+    while queues[0] and queues[1]:
+        current = (queues[0].popleft(), queues[1].popleft())
+        closed[0].add(current[0])
+        closed[1].add(current[1])
+        meet = None
+        if current[0] in closed[1]:
+            meet = current[0]
+        elif current[1] in closed[0]:
+            meet = current[1]
+        if meet is not None:
+            fwd = _backtrack(parents[0], meet)
+            bwd = _backtrack(parents[1], meet)
+            bwd.reverse()
+            return fwd + bwd[1:], len(closed[0]) + len(closed[1])
+        for dx, dy, _ in motions:
+            for side in (0, 1):
+                nxt = (current[side][0] + dx, current[side][1] + dy)
+                if nxt not in parents[side] and grid.is_free(nxt):
+                    parents[side][nxt] = current[side]
+                    queues[side].append(nxt)
     return None, len(closed[0]) + len(closed[1])
 
 
