@@ -1,0 +1,412 @@
+"""Unit tests for the path-tracking tool bundle (CPU-only).
+
+Every ``UPSTREAM_*`` constant was measured by running the original
+PythonRobotics module on its own demo scenario (animation off).
+"""
+
+import ast
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+from scipy.interpolate import CubicSpline
+
+STEP_TOOLS = [
+    "path-tracking.pure_pursuit",
+    "path-tracking.stanley",
+    "path-tracking.rear_wheel_feedback",
+    "path-tracking.lqr_steer",
+    "path-tracking.lqr_speed_steer",
+]
+ALL_TOOLS = STEP_TOOLS + [
+    "path-tracking.move_to_pose",
+    "path-tracking.dynamic_window",
+    "path-tracking.mpc_speed_steer",
+    "path-tracking.simulate",
+]
+KMH = 1.0 / 3.6
+
+# pure_pursuit.py main(): number of control steps, final time and state.
+UPSTREAM_PP_STEPS = 404
+UPSTREAM_PP_TIME = 40.400000000000304
+UPSTREAM_PP_FINAL = [48.91631941561539, -8.57615544959257, -1.3671722901477867, 2.777777777777776]
+UPSTREAM_PP_FIRST = (0.7853981633974483, 0)  # first (steer, target index)
+# stanley_control.py main().
+UPSTREAM_STANLEY_STEPS = 273
+UPSTREAM_STANLEY_FINAL = [58.72964580708312, -1.267152931093944, 0.8979159438756152,
+                          8.333333333330648]
+# lqr_steer_control.py main(): closed_loop_prediction() returns the samples
+# *before* the goal is detected; count and the last [x, y, v].
+UPSTREAM_LQR_STEER_SAMPLES = 177
+UPSTREAM_LQR_STEER_LAST = [-0.9133954821281878, -1.6248473257493967, 2.7777777532092482]
+# lqr_speed_steer_control.py main(): do_simulation(), same convention.
+UPSTREAM_LQR_SPEED_SAMPLES = 204
+UPSTREAM_LQR_SPEED_LAST = [24.69647100620026, -0.0784855885954834, 0.3236586965933633]
+# rear_wheel_feedback_control.py main(): simulate(), same convention.
+UPSTREAM_REAR_SAMPLES = 308
+UPSTREAM_REAR_LAST = [-1.2770833494591847, -1.67395515836299]
+# move_to_pose.py: move_to_pose(2, 3, 0.5, 15, 12, -1) → first command,
+# number of control steps, last recorded position.
+UPSTREAM_MTP_FIRST = (15.0, 6.399803944889463)
+UPSTREAM_MTP_STEPS = 180
+UPSTREAM_MTP_LAST = [14.999510688673276, 12.00086175205866]
+# PathFinderController(9, 15, 3).calc_control_command(-3, 1, 0.2, 2.0) → (rho, v, w).
+UPSTREAM_MTP_BEHIND = (3.1622776601683795, -28.460498941515414, -14.791509979139562)
+# dynamic_window_approach.py main(): first command, end of its predicted
+# trajectory, and the robot state after 30 control steps.
+UPSTREAM_DWA_FIRST = [0.019999999999999997, 0.06806784082777904]
+UPSTREAM_DWA_PREDICTED_ROWS = 31
+UPSTREAM_DWA_PREDICTED_END = [0.05261509865361607, 0.028621196634198105, 0.5969026041820613]
+UPSTREAM_DWA_STATE_30 = [0.7599672608402781, 0.492809662875072, 0.6398377037811239,
+                         0.5900000000000003, 0.05934119456780819]
+# model_predictive_speed_and_steer_control.py, forward course (dl = 1), first
+# MPC step from State(x=2, y=1, yaw=0.3, v=2): (steer, accel).
+UPSTREAM_MPC_FIRST = (-0.7853981633672608, 0.42824935440549877)
+
+DWA_OBSTACLES = [[-1, -1], [0, 2], [4.0, 2.0], [5.0, 4.0], [5.0, 5.0], [5.0, 6.0], [5.0, 9.0],
+                 [8.0, 9.0], [7.0, 9.0], [8.0, 10.0], [9.0, 11.0], [12.0, 13.0], [12.0, 12.0],
+                 [15.0, 15.0], [13.0, 13.0]]
+
+
+def _spline_course(ax, ay, ds=0.1, upstream_rear_wheel=False):
+    """PythonRobotics' ``calc_spline_course``: a natural cubic spline through
+    the waypoints, sampled every ``ds``. ``upstream_rear_wheel`` reproduces
+    the ``CubicSplinePath`` of rear_wheel_feedback_control.py instead."""
+    ax, ay = np.asarray(ax, float), np.asarray(ay, float)
+    if upstream_rear_wheel:
+        s = np.append([0], (np.cumsum(np.diff(ax) ** 2) + np.cumsum(np.diff(ay) ** 2)) ** 0.5)
+        bc = "not-a-knot"
+    else:
+        s = np.append([0], np.cumsum(np.hypot(np.diff(ax), np.diff(ay))))
+        bc = "natural"
+    fx, fy = CubicSpline(s, ax, bc_type=bc), CubicSpline(s, ay, bc_type=bc)
+    q = np.arange(0, s[-1], ds)
+    dx, dy, ddx, ddy = fx(q, 1), fy(q, 1), fx(q, 2), fy(q, 2)
+    return dict(path=np.column_stack([fx(q), fy(q)]).tolist(),
+                yaw=np.arctan2(dy, dx).tolist(),
+                curvature=((ddy * dx - ddx * dy) / (dx ** 2 + dy ** 2) ** 1.5).tolist())
+
+
+def _circle(radius=20.0, arc=math.pi, ds=0.2):
+    """Left-turning arc from the origin, heading +x."""
+    th = np.arange(0.0, arc, ds / radius)
+    return dict(path=np.column_stack([radius * np.sin(th), radius * (1 - np.cos(th))]).tolist(),
+                yaw=th.tolist(), curvature=[1.0 / radius] * len(th))
+
+
+def _line(length=50.0, ds=0.5):
+    xs = np.arange(0.0, length, ds)
+    return dict(path=[[float(x), 0.0] for x in xs], yaw=[0.0] * len(xs),
+                curvature=[0.0] * len(xs))
+
+
+def _args(name, course):
+    """The path arguments a step tool takes."""
+    keys = {"path-tracking.pure_pursuit": ("path",), "path-tracking.stanley": ("path", "yaw")}
+    return {k: course[k] for k in keys.get(name, ("path", "yaw", "curvature"))}
+
+
+def _bicycle(state, steer, accel, dt, wheelbase):
+    x, y, yaw, v = state
+    return [x + v * math.cos(yaw) * dt, y + v * math.sin(yaw) * dt,
+            yaw + v / wheelbase * math.tan(steer) * dt, v + accel * dt]
+
+
+@pytest.mark.parametrize("name", ALL_TOOLS)
+def test_registered_with_schema(tool_registry, name):
+    desc = tool_registry.get(name)
+    assert desc.summary
+    assert desc.schema.inputs and desc.schema.outputs
+    if name in STEP_TOOLS:
+        assert {"state", "path"} <= set(desc.schema.inputs)
+        assert {"steer", "accel", "target_index"} <= set(desc.schema.outputs)
+
+
+def test_importing_the_bundle_does_not_import_cvxpy():
+    bundle = Path(__file__).resolve().parents[1] / "tools" / "path-tracking"
+    for source in bundle.glob("*.py"):
+        for node in ast.parse(source.read_text()).body:  # module-level statements only
+            names = [a.name for a in node.names] if isinstance(node, ast.Import) else \
+                [node.module or ""] if isinstance(node, ast.ImportFrom) else []
+            assert not any(n.split(".")[0] in ("cvxpy", "matplotlib") for n in names), source.name
+
+
+# --------------------------------------------------------------------------
+# closed-loop comparisons with the upstream demos
+# --------------------------------------------------------------------------
+
+def _pure_pursuit_demo():
+    cx = np.arange(0, 50, 0.5)
+    cy = [math.sin(ix / 5.0) * ix / 2.0 for ix in cx]
+    return dict(path=np.column_stack([cx, cy]).tolist(), initial_state=[0.0, -3.0, 0.0, 0.0],
+                target_speed=10 * KMH, wheelbase=2.9, max_steer=math.pi / 4)
+
+
+def test_pure_pursuit_matches_upstream(tool_registry):
+    out = tool_registry.invoke("path-tracking.simulate", None, controller="pure_pursuit",
+                               **_pure_pursuit_demo())
+    assert out["reached_goal"] and out["reason"] == "ok"
+    assert len(out["trajectory"]) == UPSTREAM_PP_STEPS + 1 == len(out["time"])
+    assert out["time"][-1] == pytest.approx(UPSTREAM_PP_TIME)
+    assert out["trajectory"][-1] == pytest.approx(UPSTREAM_PP_FINAL, abs=1e-6)
+    # Starts 3 m off the path and converges onto it.
+    assert out["max_cross_track_error"] == pytest.approx(3.0, abs=0.05)
+    assert out["rms_cross_track_error"] < 1.0
+
+
+def test_stanley_matches_upstream(tool_registry):
+    course = _spline_course([0.0, 100.0, 100.0, 50.0, 60.0], [0.0, 0.0, -30.0, -20.0, 0.0])
+    out = tool_registry.invoke(
+        "path-tracking.simulate", None, controller="stanley", path=course["path"],
+        yaw=course["yaw"], initial_state=[0.0, 5.0, math.radians(20.0), 0.0],
+        target_speed=30 * KMH, wheelbase=2.9, max_steer=math.radians(30.0))
+    assert out["reached_goal"]
+    assert len(out["trajectory"]) == UPSTREAM_STANLEY_STEPS + 1
+    assert out["trajectory"][-1] == pytest.approx(UPSTREAM_STANLEY_FINAL, abs=1e-6)
+
+
+@pytest.mark.parametrize("controller, waypoints, samples, last", [
+    ("lqr_steer", ([0.0, 6.0, 12.5, 10.0, 7.5, 3.0, -1.0], [0.0, -3.0, -5.0, 6.5, 3.0, 5.0, -2.0]),
+     UPSTREAM_LQR_STEER_SAMPLES, UPSTREAM_LQR_STEER_LAST),
+    ("lqr_speed_steer",
+     ([0.0, 6.0, 12.5, 10.0, 17.5, 20.0, 25.0], [0.0, -3.0, -5.0, 6.5, 3.0, 0.0, 0.0]),
+     UPSTREAM_LQR_SPEED_SAMPLES, UPSTREAM_LQR_SPEED_LAST),
+])
+def test_lqr_matches_upstream(tool_registry, controller, waypoints, samples, last):
+    ax, ay = waypoints
+    out = tool_registry.invoke(
+        "path-tracking.simulate", None, controller=controller, **_spline_course(ax, ay),
+        initial_state=[0.0, 0.0, 0.0, 0.0], target_speed=10 * KMH, wheelbase=0.5,
+        max_steer=math.radians(45.0), max_time=500.0, goal=[ax[-1], ay[-1]], goal_tolerance=0.3)
+    assert out["reached_goal"]
+    # Upstream drops the state at which the goal is detected; the port keeps it.
+    assert len(out["trajectory"]) == samples + 1
+    x, y, _, v = out["trajectory"][-2]
+    assert [x, y, v] == pytest.approx(last, abs=1e-6)
+    assert math.dist(out["trajectory"][-1][:2], [ax[-1], ay[-1]]) <= 0.3
+    assert out["max_cross_track_error"] < 0.3
+
+
+def test_rear_wheel_feedback_close_to_upstream(tool_registry):
+    # Not exact: the port tracks the sampled polyline with the true lateral
+    # error, upstream a continuous spline with the squared distance.
+    ax, ay = [0.0, 6.0, 12.5, 5.0, 7.5, 3.0, -1.0], [0.0, 0.0, 5.0, 6.5, 3.0, 5.0, -2.0]
+    out = tool_registry.invoke(
+        "path-tracking.simulate", None, controller="rear_wheel_feedback",
+        **_spline_course(ax, ay, upstream_rear_wheel=True), initial_state=[0.0, 0.0, 0.0, 0.0],
+        target_speed=10 * KMH, wheelbase=2.9, max_steer=1.5, max_time=500.0,
+        goal=[ax[-1], ay[-1]], goal_tolerance=0.3)
+    assert out["reached_goal"]
+    assert abs(len(out["trajectory"]) - (UPSTREAM_REAR_SAMPLES + 1)) <= 3
+    assert math.dist(out["trajectory"][-2][:2], UPSTREAM_REAR_LAST) < 0.5
+
+
+# --------------------------------------------------------------------------
+# single-step laws
+# --------------------------------------------------------------------------
+
+def test_pure_pursuit_first_step_matches_upstream(tool_registry):
+    demo = _pure_pursuit_demo()
+    out = tool_registry.invoke("path-tracking.pure_pursuit", None, state=demo["initial_state"],
+                               path=demo["path"], target_speed=demo["target_speed"])
+    assert (out["steer"], out["target_index"]) == pytest.approx(UPSTREAM_PP_FIRST)
+    assert out["accel"] == pytest.approx(10 * KMH)  # Kp * (target - 0)
+    assert out["lookahead"] == pytest.approx(2.0)
+    assert out["target_point"] == demo["path"][out["target_index"]]
+
+
+def test_step_tool_with_threaded_memory_reproduces_simulate(tool_registry):
+    demo = _pure_pursuit_demo()
+    ref = tool_registry.invoke("path-tracking.simulate", None, controller="pure_pursuit", **demo)
+    state, memory = demo["initial_state"], {}
+    for expected in ref["trajectory"][1:60]:
+        out = tool_registry.invoke("path-tracking.pure_pursuit", None, state=state,
+                                   path=demo["path"], target_speed=demo["target_speed"], **memory)
+        memory = {"last_target_index": out["target_index"], "nearest_index": out["nearest_index"]}
+        state = _bicycle(state, out["steer"], out["accel"], 0.1, 2.9)
+        assert state == pytest.approx(expected, abs=1e-9)
+
+
+@pytest.mark.parametrize("name", STEP_TOOLS)
+def test_steers_back_toward_the_path(tool_registry, name):
+    course = _args(name, _line())
+    kw = dict(target_speed=3.0, wheelbase=2.0)
+    left = tool_registry.invoke(name, None, state=[10.0, 1.0, 0.0, 2.0], **course, **kw)
+    right = tool_registry.invoke(name, None, state=[10.0, -1.0, 0.0, 2.0], **course, **kw)
+    on = tool_registry.invoke(name, None, state=[10.0, 0.0, 0.0, 3.0], **course, **kw)
+    assert left["steer"] < -0.05 and right["steer"] > 0.05
+    assert left["steer"] == pytest.approx(-right["steer"])
+    assert on["steer"] == pytest.approx(0.0, abs=1e-9)
+    assert on["accel"] == pytest.approx(0.0, abs=1e-9)  # already at target speed
+    assert left["accel"] > 0  # slower than target
+
+
+@pytest.mark.parametrize("controller, wheelbase, limit", [
+    ("stanley", 2.9, 0.2), ("rear_wheel_feedback", 2.9, 0.05),
+    ("lqr_steer", 0.5, 0.05), ("lqr_speed_steer", 0.5, 0.05),
+])
+def test_tracks_a_circle(tool_registry, controller, wheelbase, limit):
+    course = _circle()
+    out = tool_registry.invoke("path-tracking.simulate", None, controller=controller, **course,
+                               target_speed=3.0, wheelbase=wheelbase)
+    assert out["reached_goal"], out["reason"]
+    assert out["trajectory"][0] == [0.0, 0.0, 0.0, 0.0]
+    assert out["rms_cross_track_error"] < limit
+    assert out["max_cross_track_error"] < 4 * limit
+
+
+def test_simulate_timeout_is_clean_exit(tool_registry):
+    out = tool_registry.invoke("path-tracking.simulate", None, controller="pure_pursuit",
+                               max_time=2.0, **_pure_pursuit_demo())
+    assert not out["reached_goal"] and "max_time" in out["reason"]
+    assert out["time"][-1] == pytest.approx(2.0)
+    assert len(out["trajectory"]) == len(out["time"]) == 21
+
+
+# --------------------------------------------------------------------------
+# move to pose
+# --------------------------------------------------------------------------
+
+def test_move_to_pose_matches_upstream(tool_registry):
+    goal = [15.0, 12.0, -1.0]
+    x, y, theta, dt = 2.0, 3.0, 0.5, 0.01
+    steps = 0
+    out = tool_registry.invoke("path-tracking.move_to_pose", None, pose=[x, y, theta], goal=goal)
+    assert (out["v"], out["omega"]) == pytest.approx(UPSTREAM_MTP_FIRST)
+    while not out["at_goal"] and steps < 1000:
+        theta += out["omega"] * dt
+        x += out["v"] * math.cos(theta) * dt
+        y += out["v"] * math.sin(theta) * dt
+        steps += 1
+        out = tool_registry.invoke("path-tracking.move_to_pose", None, pose=[x, y, theta],
+                                   goal=goal)
+    # Upstream runs one more loop pass, in which it notices rho <= 0.001.
+    assert steps == UPSTREAM_MTP_STEPS - 1
+    assert [x, y] == pytest.approx(UPSTREAM_MTP_LAST, abs=1e-9)
+    assert out == {"v": 0.0, "omega": 0.0, "distance": out["distance"], "at_goal": True}
+    assert out["distance"] <= 0.001
+    assert abs((theta - goal[2] + math.pi) % (2 * math.pi) - math.pi) < 0.1
+
+
+def test_move_to_pose_reverses_to_a_goal_behind(tool_registry):
+    out = tool_registry.invoke("path-tracking.move_to_pose", None, pose=[3.0, -1.0, 0.2],
+                               goal=[0.0, 0.0, 2.0], max_linear_speed=100.0,
+                               max_angular_speed=100.0)
+    assert (out["distance"], out["v"], out["omega"]) == pytest.approx(UPSTREAM_MTP_BEHIND)
+    clipped = tool_registry.invoke("path-tracking.move_to_pose", None, pose=[3.0, -1.0, 0.2],
+                                   goal=[0.0, 0.0, 2.0])
+    assert (clipped["v"], clipped["omega"]) == (-15.0, -7.0)
+
+
+# --------------------------------------------------------------------------
+# dynamic window approach
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("robot_type", ["circle", "rectangle"])
+def test_dynamic_window_matches_upstream(tool_registry, robot_type):
+    state, goal, dt = [0.0, 0.0, math.pi / 8.0, 0.0, 0.0], [10.0, 10.0], 0.1
+    for step in range(30):
+        out = tool_registry.invoke("path-tracking.dynamic_window", None, state=state, goal=goal,
+                                   obstacles=DWA_OBSTACLES, robot_type=robot_type)
+        assert out["found"] and out["reason"] == "ok" and not out["at_goal"]
+        if step == 0:
+            assert [out["v"], out["omega"]] == pytest.approx(UPSTREAM_DWA_FIRST)
+            assert len(out["trajectory"]) == UPSTREAM_DWA_PREDICTED_ROWS
+            assert out["trajectory"][0] == state
+            assert out["trajectory"][-1][:3] == pytest.approx(UPSTREAM_DWA_PREDICTED_END)
+        yaw = state[2] + out["omega"] * dt
+        state = [state[0] + out["v"] * math.cos(yaw) * dt,
+                 state[1] + out["v"] * math.sin(yaw) * dt, yaw, out["v"], out["omega"]]
+    assert state == pytest.approx(UPSTREAM_DWA_STATE_30, abs=1e-9)
+
+
+def test_dynamic_window_without_obstacles_heads_for_the_goal(tool_registry):
+    out = tool_registry.invoke("path-tracking.dynamic_window", None,
+                               state=[0.0, 0.0, 0.0, 0.5, 0.0], goal=[0.0, 5.0], obstacles=[])
+    assert out["found"] and out["v"] > 0.5 and out["omega"] > 0  # speeds up, turns left
+    near = tool_registry.invoke("path-tracking.dynamic_window", None,
+                                state=[0.0, 4.5, 0.0, 0.0, 0.0], goal=[0.0, 5.0], obstacles=[])
+    assert near["at_goal"]
+
+
+def test_dynamic_window_boxed_in_is_clean_exit(tool_registry):
+    out = tool_registry.invoke("path-tracking.dynamic_window", None,
+                               state=[0.0, 0.0, 0.0, 0.0, 0.0], goal=[5.0, 0.0],
+                               obstacles=[[0.5, 0.0], [-0.5, 0.0]])
+    assert out == {"found": False, "v": 0.0, "omega": 0.0, "trajectory": [], "cost": math.inf,
+                   "at_goal": False, "reason": out["reason"]}
+    assert "collides" in out["reason"]
+
+
+# --------------------------------------------------------------------------
+# MPC
+# --------------------------------------------------------------------------
+
+def _mpc_course():
+    return _spline_course([0.0, 60.0, 125.0, 50.0, 75.0, 30.0, -10.0],
+                          [0.0, 0.0, 50.0, 65.0, 30.0, 50.0, -20.0], ds=1.0)
+
+
+def test_mpc_first_step_matches_upstream(tool_registry):
+    course = _mpc_course()
+    out = tool_registry.invoke("path-tracking.mpc_speed_steer", None, state=[2.0, 1.0, 0.3, 2.0],
+                               path=course["path"], yaw=course["yaw"], path_step=1.0)
+    assert out["ok"] and out["reason"] == "ok"
+    assert (out["steer"], out["accel"]) == pytest.approx(UPSTREAM_MPC_FIRST, abs=1e-5)
+    assert out["target_index"] == 2
+    assert len(out["accel_sequence"]) == len(out["steer_sequence"]) == 5
+    assert len(out["predicted"]) == 6
+    assert out["predicted"][0] == pytest.approx([2.0, 1.0, 0.3, 2.0], abs=1e-6)
+    # Limits hold over the horizon; the warm start is accepted on the next call.
+    assert max(map(abs, out["steer_sequence"])) <= math.pi / 4 + 1e-6
+    assert max(map(abs, out["accel_sequence"])) <= 1.0 + 1e-6
+    again = tool_registry.invoke(
+        "path-tracking.mpc_speed_steer", None, state=[2.0, 1.0, 0.3, 2.0], path=course["path"],
+        yaw=course["yaw"], path_step=1.0, last_target_index=out["target_index"],
+        prev_accel=out["accel_sequence"], prev_steer=out["steer_sequence"])
+    assert again["ok"] and again["steer"] == pytest.approx(out["steer"], abs=1e-3)
+
+
+def test_mpc_infeasible_is_clean_exit(tool_registry):
+    course = _mpc_course()
+    # Faster than max_speed: the speed constraint cannot hold at the first step.
+    out = tool_registry.invoke("path-tracking.mpc_speed_steer", None,
+                               state=[0.0, 0.0, 0.0, 30.0], path=course["path"],
+                               yaw=course["yaw"], max_iterations=1)
+    assert not out["ok"] and "solver" in out["reason"]
+    assert (out["steer"], out["accel"]) == (0.0, 0.0)
+    assert out["steer_sequence"] == [] and out["predicted"] == []
+
+
+# --------------------------------------------------------------------------
+# argument checking
+# --------------------------------------------------------------------------
+
+def test_invalid_arguments_raise(tool_registry):
+    line = _line()
+    state = [0.0, 0.0, 0.0, 1.0]
+    with pytest.raises(ValueError):  # state needs 4 numbers
+        tool_registry.invoke("path-tracking.pure_pursuit", None, state=[0.0, 0.0],
+                             path=line["path"])
+    with pytest.raises(ValueError):  # a path needs at least 2 points
+        tool_registry.invoke("path-tracking.pure_pursuit", None, state=state, path=[[0.0, 0.0]])
+    with pytest.raises(ValueError):  # yaw must match the path
+        tool_registry.invoke("path-tracking.stanley", None, state=state, path=line["path"],
+                             yaw=[0.0])
+    with pytest.raises(ValueError):
+        tool_registry.invoke("path-tracking.lqr_steer", None, state=state, **line, dt=0.0)
+    with pytest.raises(ValueError):
+        tool_registry.invoke("path-tracking.rear_wheel_feedback", None, state=state, **line,
+                             wheelbase=-1.0)
+    with pytest.raises(ValueError):
+        tool_registry.invoke("path-tracking.simulate", None, controller="bang_bang", **line)
+    with pytest.raises(ValueError):  # LQR needs curvature
+        tool_registry.invoke("path-tracking.simulate", None, controller="lqr_steer",
+                             path=line["path"], yaw=line["yaw"])
+    with pytest.raises(ValueError):
+        tool_registry.invoke("path-tracking.dynamic_window", None, state=[0.0] * 5,
+                             goal=[1.0, 1.0], obstacles=[], robot_type="triangle")
+    with pytest.raises(ValueError):  # warm start must span the horizon
+        tool_registry.invoke("path-tracking.mpc_speed_steer", None, state=state,
+                             path=line["path"], yaw=line["yaw"], prev_accel=[0.0])
