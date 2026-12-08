@@ -8,6 +8,11 @@ Copyright (c) 2016 - now Atsushi Sakai and other contributors (MIT).
 
 Differences from upstream:
 
+- ``ekf_step(jacobian="exact")`` (default) uses the Jacobian of the motion
+  model as it is actually applied: the velocity state is overwritten by the
+  commanded speed, so the predicted state does not depend on it.
+  ``jacobian="upstream"`` keeps upstream's matrix, which has velocity terms
+  as if the state were carried over, and reproduces upstream's numbers;
 - one step is a pure function of ``(x, P, u, z, dt, Q, R)``; ``z=None``
   returns the prediction only;
 - the CKF keeps upstream's cubature rule (2n points at ``±sqrt(n)`` columns
@@ -44,14 +49,23 @@ def _sqrtm(P: np.ndarray) -> np.ndarray:
     return root
 
 
-def ekf_step(x, P, u, z, dt, Q, R):
+JACOBIANS = ("exact", "upstream")
+
+
+def ekf_step(x, P, u, z, dt, Q, R, jacobian="exact"):
+    if jacobian not in JACOBIANS:
+        raise ValueError(f"jacobian must be one of {JACOBIANS}, got {jacobian!r}")
     x_pred = motion_model(x, u, dt)
     yaw, v = x[2], u[0]
+    # The motion model takes the speed from the control and overwrites the
+    # velocity state with it, so nothing depends on the previous v: its
+    # column is zero. Upstream differentiates as if v were carried over.
+    carried = 1.0 if jacobian == "upstream" else 0.0
     jF = np.array([
-        [1.0, 0.0, -dt * v * math.sin(yaw), dt * math.cos(yaw)],
-        [0.0, 1.0, dt * v * math.cos(yaw), dt * math.sin(yaw)],
+        [1.0, 0.0, -dt * v * math.sin(yaw), carried * dt * math.cos(yaw)],
+        [0.0, 1.0, dt * v * math.cos(yaw), carried * dt * math.sin(yaw)],
         [0.0, 0.0, 1.0, 0.0],
-        [0.0, 0.0, 0.0, 1.0]])
+        [0.0, 0.0, 0.0, carried]])
     P_pred = jF @ P @ jF.T + Q
     if z is None:
         return x_pred, P_pred

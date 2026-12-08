@@ -129,6 +129,7 @@ def ekf_step(
     dt: float = 0.1,
     Q: list[list[float]] | None = None,
     R: list[list[float]] | None = None,
+    jacobian: str = "exact",
 ) -> GaussianBelief:
     """Extended Kalman filter: predict with the unicycle model, correct with a position fix.
 
@@ -142,8 +143,12 @@ def ekf_step(
         Q: 4x4 process noise covariance added per step; default
             ``diag([0.1, 0.1, deg2rad(1), 1.0])**2``.
         R: 2x2 observation noise covariance [m^2]; default ``diag([1, 1])**2``.
+        jacobian: ``"exact"`` (default) linearises the motion model as it is
+            applied (the velocity state is overwritten by ``u``);
+            ``"upstream"`` uses PythonRobotics' Jacobian and reproduces its
+            numbers exactly.
     """
-    return _gaussian(*_kalman.ekf_step(*_gaussian_args(x, P, u, z, dt, Q, R)))
+    return _gaussian(*_kalman.ekf_step(*_gaussian_args(x, P, u, z, dt, Q, R), jacobian))
 
 
 @tool(name="localization.ukf_step",

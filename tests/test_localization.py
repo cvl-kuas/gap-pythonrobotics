@@ -140,16 +140,47 @@ def test_motion_model_drives_a_circle(tool_registry):
 def test_gaussian_filters_match_upstream(tool_registry, name):
     x, P = X0, P0
     for u, z in zip(US, ZS, strict=True):
-        out = tool_registry.invoke(f"localization.{name}_step", None, x=x, P=P, u=u, z=z)
+        extra = {"jacobian": "upstream"} if name == "ekf" else {}
+        out = tool_registry.invoke(f"localization.{name}_step", None, x=x, P=P, u=u, z=z,
+                                   **extra)
         x, P = out["x"], out["P"]
     ref_x, ref_P = UPSTREAM[name]
     assert x == pytest.approx(ref_x, rel=1e-8, abs=1e-8)
     assert np.asarray(P) == pytest.approx(np.asarray(ref_P), rel=1e-8, abs=1e-8)
 
 
+def test_ekf_exact_jacobian_prediction_matches_monte_carlo(tool_registry):
+    """Samples of N(x, P) pushed through the motion model give the covariance
+    the prediction must return. Only the default (exact) Jacobian does."""
+    x0 = [1.0, 2.0, 0.7, 3.0]
+    a = np.array([[0.3, 0.05, 0.01, 0.0], [0.05, 0.2, -0.02, 0.1],
+                  [0.01, -0.02, 0.05, 0.0], [0.0, 0.1, 0.0, 0.8]])
+    p0 = a @ a.T
+    u, dt = [5.0, 0.2], 1.0
+    samples = np.random.default_rng(0).multivariate_normal(x0, p0, 200_000)
+    moved = np.column_stack([
+        samples[:, 0] + dt * u[0] * np.cos(samples[:, 2]),
+        samples[:, 1] + dt * u[0] * np.sin(samples[:, 2]),
+        samples[:, 2] + dt * u[1],
+        np.full(len(samples), u[0]),  # the velocity state is overwritten by the control
+    ])
+    empirical = np.cov(moved.T)
+    kwargs = dict(x=x0, P=p0.tolist(), u=u, dt=dt, Q=np.zeros((4, 4)).tolist())
+    exact = tool_registry.invoke("localization.ekf_step", None, **kwargs)
+    upstream = tool_registry.invoke("localization.ekf_step", None, jacobian="upstream", **kwargs)
+    assert exact == tool_registry.invoke("localization.ekf_step", None, jacobian="exact", **kwargs)
+    assert exact["x"] == upstream["x"]  # the two only differ in P
+    assert np.abs(np.asarray(exact["P"]) - empirical).max() < 0.02
+    assert np.abs(np.asarray(upstream["P"]) - empirical).max() > 0.5
+    with pytest.raises(ValueError, match="jacobian"):
+        tool_registry.invoke("localization.ekf_step", None, jacobian="numeric", **kwargs)
+
+
 @pytest.mark.parametrize("name", ["ekf", "ckf"])
 def test_predict_only_matches_upstream(tool_registry, name):
-    out = tool_registry.invoke(f"localization.{name}_step", None, x=X0, P=P0, u=US[0], z=None)
+    extra = {"jacobian": "upstream"} if name == "ekf" else {}
+    out = tool_registry.invoke(f"localization.{name}_step", None, x=X0, P=P0, u=US[0], z=None,
+                               **extra)
     ref_x, ref_P = UPSTREAM[f"{name}_pred"]
     assert out["x"] == pytest.approx(ref_x, rel=1e-10, abs=1e-12)
     assert np.asarray(out["P"]) == pytest.approx(np.asarray(ref_P), rel=1e-10, abs=1e-12)
