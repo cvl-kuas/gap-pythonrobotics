@@ -1,6 +1,7 @@
 """Unit tests for the arm-kinematics tool bundle (CPU-only)."""
 
 import hashlib
+import json
 import math
 
 import numpy as np
@@ -8,7 +9,7 @@ import pytest
 
 P = "arm-kinematics."
 ALL_TOOLS = ["two_link_ik", "planar_fk", "planar_ik", "dh_fk", "dh_jacobian", "dh_ik",
-             "joint_space_plan"]
+             "joint_space_plan", "rrt_star_joint_plan"]
 
 # --- Reference values measured by running PythonRobotics itself -------------
 
@@ -123,7 +124,7 @@ def test_registered_with_schema(tool_registry, name):
     assert desc.summary
     assert desc.schema.inputs and desc.schema.outputs
     assert "kinematics" in desc.tags and "cpu" in desc.tags
-    assert ("planning" in desc.tags) == (name == "joint_space_plan")
+    assert ("planning" in desc.tags) == (name in ("joint_space_plan", "rrt_star_joint_plan"))
 
 
 # --- planar ------------------------------------------------------------------
@@ -353,6 +354,173 @@ def test_joint_space_plan_clean_exits(call):
         assert "unreachable" in out["reason"]
 
 
+# --- RRT* for a DH arm among spheres -----------------------------------------
+
+#: Scene of rrt_star_seven_joint_arm_control.main(): the Panda among three spheres.
+RRT_SCENE = dict(dh_params=PANDA, start=[0.0] * 7, goal=[1.5] * 7, joint_limits=[0.0, 2.0],
+                 obstacles=[[-0.3, -0.3, 0.7, 0.1], [0.0, -0.3, 0.7, 0.1],
+                            [0.2, -0.1, 0.3, 0.15]])
+#: RobotArm(PANDA).get_points(Q)
+UPSTREAM_ARM_POINTS = [
+    [0.0, 0.0, 0.0], [0.0, 0.0, 0.333], [0.0, 0.0, 0.333],
+    [0.19223844352439656, 0.043791010327373155, 0.5933631660696753],
+    [0.1967409922386958, 0.03536398193280021, 0.6753080392925465],
+    [0.5534507419415956, 0.17745295923104054, 0.6703203547360876],
+    [0.605260707377873, 0.23207948071356668, 0.6247608262902087],
+    [0.5247454918753395, 0.25208682455542125, 0.5571885963064765]]
+#: Upstream RRTStar(...).planning() on RRT_SCENE (rand_area=[0, 2], max_iter=200) with its
+#: random.randint / np.random.uniform calls served from numpy.random.default_rng(seed), the
+#: stream the port draws from. Path reversed to start → goal. Per seed (plus keyword
+#: changes): waypoints, joint-space length, sha256 of the path rounded to 9 decimals,
+#: second and second-to-last waypoint.
+UPSTREAM_RRT = [
+    (0, {}, 25, 4.795956866908364, "83b3849f5121bebe",
+     [0.0343361256306116, 0.005214756671202909, 0.0021034948755157467, 0.10350602042344809,
+      0.11616765605025273, 0.07720736843622465, 0.09284402932817853],
+     [1.3667469783157478, 1.4050059017762824, 1.4380703576519445, 1.344893568938201,
+      1.386586695745694, 1.3742585485115422, 1.4348582712656277]),
+    (1, {}, 25, 4.742894133673611, "f2ee96ba39d92062",
+     [0.11061856528383485, 0.01677784179717966, 0.11040741609097648, 0.03629212558576884,
+      0.049268335669275846, 0.09633116316178399, 0.04762414551498926],
+     [1.4006121917141248, 1.3756372570149151, 1.4473245341657472, 1.4256314200882232,
+      1.4087030626843933, 1.4184405484429734, 1.3982106753437928]),
+    (7, {}, 26, 4.905082386113095, "2a64d07719663582",
+     [0.10386063593628808, 0.08979265475908152, 0.026069775057595758, 0.03474697023588257,
+      0.10112173515960868, 0.0006095067641490458, 0.09506463865136026],
+     [1.4657417579050611, 1.4065670954465432, 1.431065406357003, 1.41874394632338,
+      1.418213411711555, 1.4265840385409492, 1.4066084778555021]),
+    # search_until_max_iter=True exercises upstream's rewiring over 150 iterations.
+    (3, dict(search_until_max_iter=True, max_iter=150), 24, 4.530832687271297,
+     "129998bf0bd941ab",
+     [0.0388201108575698, 0.1313521262792003, 0.09543324365938213, 0.015430414719213335,
+      0.07100206860355937, 0.07853040292679392, 0.026185841429137848],
+     [1.4464437893687865, 1.4123181794051642, 1.4089666143055528, 1.4128650464474641,
+      1.3916371851541296, 1.3996000361494918, 1.4291118463437837]),
+]
+
+
+def _arm_clearance(call, path, obstacles, links, step):
+    """Smallest (distance − radius) of the arm to any sphere along a joint path.
+
+    The path is sampled every ``step`` rad (and at every waypoint); ``links``
+    measures to the link segments, otherwise to the joint origins only.
+    """
+    worst = math.inf
+    for a, b in zip(path, path[1:], strict=False):
+        a, b = np.array(a), np.array(b)
+        dist = float(np.linalg.norm(b - a))
+        ts = [min(i * step / dist, 1.0) for i in range(int(math.ceil(dist / step)) + 1)]
+        for t in ts:
+            pts = np.array(call("dh_fk", dh_params=PANDA,
+                                joint_angles=(a + t * (b - a)).tolist())["joint_positions"])
+            for x, y, z, r in obstacles:
+                c = np.array([x, y, z])
+                if not links:
+                    worst = min(worst, float(np.linalg.norm(pts - c, axis=1).min()) - r)
+                    continue
+                for p0, p1 in zip(pts, pts[1:], strict=False):
+                    d = p1 - p0
+                    dd = float(d @ d)
+                    s = 0.0 if dd == 0 else min(1.0, max(0.0, float((c - p0) @ d) / dd))
+                    worst = min(worst, float(np.linalg.norm(p0 + s * d - c)) - r)
+    return worst
+
+
+def _digest(path):
+    text = json.dumps([[round(v, 9) for v in q] for q in path])
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def test_rrt_star_arm_points_match_upstream(call):
+    out = call("dh_fk", dh_params=PANDA, joint_angles=Q)
+    assert np.array(out["joint_positions"]) == pytest.approx(np.array(UPSTREAM_ARM_POINTS),
+                                                             abs=1e-12)
+
+
+@pytest.mark.parametrize(("seed", "kwargs", "points", "cost", "digest", "second", "before_last"),
+                         UPSTREAM_RRT)
+def test_rrt_star_upstream_variant_matches_upstream(call, seed, kwargs, points, cost, digest,
+                                                    second, before_last):
+    out = call("rrt_star_joint_plan", variant="upstream", seed=seed, **RRT_SCENE, **kwargs)
+    assert out["found"] and out["reason"] == "ok"
+    path = out["path"]
+    assert len(path) == points
+    assert path[0] == RRT_SCENE["start"] and path[-1] == RRT_SCENE["goal"]
+    assert path[1] == pytest.approx(second, abs=1e-12)
+    assert path[-2] == pytest.approx(before_last, abs=1e-12)
+    assert out["cost"] == pytest.approx(cost, rel=1e-12)
+    assert _digest(path) == digest
+
+
+def test_rrt_star_upstream_variant_lets_links_cut_through_spheres(call):
+    """The defect the default fixes: upstream only tests the joint origins."""
+    out = call("rrt_star_joint_plan", variant="upstream", seed=2, **RRT_SCENE)
+    assert out["found"]
+    obstacles = RRT_SCENE["obstacles"]
+    assert _arm_clearance(call, out["path"], obstacles, links=False, step=0.1) > 0
+    assert _arm_clearance(call, out["path"], obstacles, links=True, step=0.1) < -0.03
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2, 3])
+def test_rrt_star_path_is_collision_free(call, seed):
+    out = call("rrt_star_joint_plan", seed=seed, **RRT_SCENE)
+    assert out["found"] and out["reason"] == "ok" and 0 < out["iterations"] <= 200
+    path = np.array(out["path"])
+    assert path[0].tolist() == RRT_SCENE["start"] and path[-1].tolist() == RRT_SCENE["goal"]
+    assert np.all(path >= 0.0) and np.all(path <= 2.0)  # inside the joint limits
+    steps = np.linalg.norm(np.diff(path, axis=0), axis=1)
+    assert np.all(steps > 0) and steps.max() <= 0.3 + 1e-9  # expand_dis
+    assert out["cost"] == pytest.approx(steps.sum())
+    assert out["cost"] >= math.dist(RRT_SCENE["start"], RRT_SCENE["goal"]) - 1e-9
+    # No link touches a sphere at the planner's own resolution, and between those checks
+    # nothing worse than a sub-millimetre graze.
+    obstacles = RRT_SCENE["obstacles"]
+    assert _arm_clearance(call, out["path"], obstacles, links=True, step=0.1) > 0
+    assert _arm_clearance(call, out["path"], obstacles, links=True, step=0.02) > -1e-3
+
+
+def test_rrt_star_is_seeded_and_improves_with_more_iterations(call):
+    first = call("rrt_star_joint_plan", seed=3, **RRT_SCENE)
+    assert call("rrt_star_joint_plan", seed=3, **RRT_SCENE) == first
+    assert call("rrt_star_joint_plan", seed=4, **RRT_SCENE)["path"] != first["path"]
+    more = call("rrt_star_joint_plan", seed=3, max_iter=300, search_until_max_iter=True,
+                **RRT_SCENE)
+    assert more["found"] and more["iterations"] == 300
+    assert more["cost"] <= first["cost"] + 1e-9
+    # Without obstacles and with pure goal sampling the tree walks the straight line.
+    free = call("rrt_star_joint_plan", seed=0, goal_sample_rate=100,
+                **{**RRT_SCENE, "obstacles": []})
+    assert free["found"]
+    assert free["cost"] == pytest.approx(math.dist(RRT_SCENE["start"], RRT_SCENE["goal"]))
+
+
+def test_rrt_star_clean_exits(call):
+    def failed(**changes):
+        out = call("rrt_star_joint_plan", seed=0, **{**RRT_SCENE, **changes})
+        assert out == {"found": False, "path": [], "cost": 0.0,
+                       "iterations": out["iterations"], "reason": out["reason"]}
+        return out
+
+    out = failed(max_iter=5)
+    assert out["iterations"] == 5 and "within 5 iterations" in out["reason"]
+    assert failed(max_iter=0)["iterations"] == 0
+    # A sphere on the elbow (frame 3 at the zero pose is at z = 0.649).
+    elbow = [[0.0825, 0.0, 0.649, 0.05]]
+    out = failed(obstacles=elbow)
+    assert out["iterations"] == 0 and "start" in out["reason"] and "collides" in out["reason"]
+    out = failed(obstacles=elbow, start=RRT_SCENE["goal"], goal=RRT_SCENE["start"])
+    assert "goal" in out["reason"] and "collides" in out["reason"]
+    # A sphere on the middle of the first link misses every joint origin: only the
+    # default (link) check sees it.
+    mid_link = [[0.0, 0.0, 0.15, 0.05]]
+    assert "start" in failed(obstacles=mid_link)["reason"]
+    assert call("rrt_star_joint_plan", seed=0, variant="upstream",
+                **{**RRT_SCENE, "obstacles": mid_link})["found"]
+    out = failed(goal=[2.5] * 7)
+    assert "goal" in out["reason"] and "limits" in out["reason"]
+    assert "start" in failed(joint_limits=[[0.5, 2.0]] * 7)["reason"]
+
+
 # --- malformed arguments --------------------------------------------------------
 
 @pytest.mark.parametrize(("name", "kwargs"), [
@@ -387,6 +555,17 @@ def test_joint_space_plan_clean_exits(call):
                               obstacles=[], grid_size=1)),
     ("joint_space_plan", dict(link_lengths=[1.0, 1.0], start=[0.0, 0.0], goal=[1.0, 0.0],
                               obstacles=[], search="rrt")),
+    ("rrt_star_joint_plan", {**RRT_SCENE, "start": [0.0] * 6}),
+    ("rrt_star_joint_plan", {**RRT_SCENE, "dh_params": [[0.0, 0.0, 1.0]]}),
+    ("rrt_star_joint_plan", {**RRT_SCENE, "obstacles": [[0.0, 0.0, 0.5]]}),
+    ("rrt_star_joint_plan", {**RRT_SCENE, "obstacles": [[0.0, 0.0, 0.5, 0.0]]}),
+    ("rrt_star_joint_plan", {**RRT_SCENE, "joint_limits": [2.0, 0.0]}),
+    ("rrt_star_joint_plan", {**RRT_SCENE, "joint_limits": [[0.0, 2.0]] * 6}),
+    ("rrt_star_joint_plan", {**RRT_SCENE, "expand_dis": 0.0}),
+    ("rrt_star_joint_plan", {**RRT_SCENE, "path_resolution": -0.1}),
+    ("rrt_star_joint_plan", {**RRT_SCENE, "goal_sample_rate": 150}),
+    ("rrt_star_joint_plan", {**RRT_SCENE, "max_iter": -1}),
+    ("rrt_star_joint_plan", {**RRT_SCENE, "variant": "informed"}),
 ])
 def test_malformed_arguments_raise(call, name, kwargs):
     with pytest.raises(ValueError):

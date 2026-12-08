@@ -3,10 +3,11 @@ name: arm-kinematics
 description: Textbook serial-arm kinematics ported from PythonRobotics —
   analytic 2-link inverse kinematics, N-link planar forward kinematics and
   Jacobian pseudo-inverse IK, Denavit-Hartenberg forward kinematics, geometric
-  Jacobian and iterative full-pose IK for 3D arms, and a collision-free
-  joint-space planner for a 2-link arm among circular obstacles. Works from
-  link lengths or a DH table alone, in radians and metres. Use when an arm is
-  described by its geometry rather than by a robot model the connector knows.
+  Jacobian and iterative full-pose IK for 3D arms, a collision-free
+  joint-space planner for a 2-link arm among circular obstacles, and RRT* in
+  joint space for an N-joint DH arm among spheres. Works from link lengths or
+  a DH table alone, in radians and metres. Use when an arm is described by
+  its geometry rather than by a robot model the connector knows.
 license: MIT
 compatibility: requires gap>=0.1
 metadata: {category: kinematics, tags: [kinematics, inverse-kinematics, manipulation, planning, cpu]}
@@ -20,6 +21,7 @@ gap:
     - arm-kinematics.dh_jacobian: 6xN geometric Jacobian of a serial arm from Denavit-Hartenberg parameters.
     - arm-kinematics.dh_ik: Iterative full-pose inverse kinematics of a DH-parameter serial arm.
     - arm-kinematics.joint_space_plan: Collision-free joint path for a 2-link planar arm among circular obstacles.
+    - arm-kinematics.rrt_star_joint_plan: RRT* joint-space path for an N-joint DH arm among spherical obstacles.
 ---
 
 # arm-kinematics
@@ -28,7 +30,7 @@ Serial-arm kinematics from
 [PythonRobotics](https://github.com/AtsushiSakai/PythonRobotics)
 (`ArmNavigation/two_joint_arm_to_point_control`,
 `n_joint_arm_to_point_control`, `n_joint_arm_3d`,
-`arm_obstacle_navigation`), repackaged as stateless typed tools. The arm is
+`arm_obstacle_navigation`, `rrt_star_seven_joint_arm_control`), repackaged as stateless typed tools. The arm is
 whatever the arguments say it is — link lengths or a DH table — independent
 of any robot model. Pure numpy — no GPU, no weights, no environment
 variables.
@@ -67,6 +69,13 @@ ik = ctx.tool("arm-kinematics.dh_ik", dh_params=panda, joint_angles=q,
               target=[0.4, 0.1, 0.5, 0.2, 1.0, -0.3], step=0.5)
 # {"converged": True, "joint_angles": [...], "position": [...], "euler": [...],
 #  "error": 0.005, "iterations": 13, "reason": "ok"}
+
+plan = ctx.tool("arm-kinematics.rrt_star_joint_plan", dh_params=panda,
+                start=[0.0] * 7, goal=[1.5] * 7, joint_limits=[0.0, 2.0],
+                obstacles=[[-0.3, -0.3, 0.7, 0.1], [0.0, -0.3, 0.7, 0.1],
+                           [0.2, -0.1, 0.3, 0.15]],             # [x, y, z, radius]
+                seed=0)
+# {"found": True, "path": [[0.0] * 7, ..., [1.5] * 7], "cost": 5.02, "iterations": 31, "reason": "ok"}
 ```
 
 ## When to use
@@ -80,14 +89,18 @@ ik = ctx.tool("arm-kinematics.dh_ik", dh_params=panda, joint_angles=q,
   velocity mapping, manipulability, numerical IK to a full 6-D pose.
 - `joint_space_plan` to move a planar 2-link arm between two configurations
   around circular obstacles without either link touching them.
+- `rrt_star_joint_plan` for a collision-free joint path of a 3D arm with any
+  number of joints, given only its DH table and spherical obstacles.
 
 ## When NOT to use
 
 - Commanding a robot the connector already models — use the connector's own
   IK and motion tools, which know joint limits, self-collision and the real
   kinematic calibration. Nothing here knows joint limits.
-- Collision-aware planning for arms with more than two links or in 3D — use
-  a planner bundle such as `curobo`.
+- Collision-aware planning that must respect the real link shapes,
+  self-collision or non-spherical obstacles — use a planner bundle such as
+  `curobo`. `rrt_star_joint_plan` treats links as lines between DH frame
+  origins and `joint_space_plan` handles two planar links only.
 - Trajectory generation: outputs are joint configurations, with no timing,
   velocity or acceleration limits.
 - Mobile-base path planning — use `grid-planning`.
@@ -133,3 +146,21 @@ ik = ctx.tool("arm-kinematics.dh_ik", dh_params=panda, joint_angles=q,
   `astar_torus` is really greedy best-first; `search="greedy"` reproduces
   its route (often much longer) cell for cell. Unlike upstream, a colliding start
   or goal is reported instead of planned through.
+- **`rrt_star_joint_plan` is random.** Pass `seed` for a reproducible
+  path. Running out of `max_iter` is `found: False`; so is a start or goal
+  that collides or lies outside `joint_limits`. `joint_limits` is the
+  sampling box (default `[-pi, pi]` per joint) — tighten it to the arm's
+  real range, the search is much faster in a small box.
+- `rrt_star_joint_plan` models the arm as line segments between consecutive
+  DH frame origins (zero thickness, no self-collision): inflate obstacle
+  radii by the link radius plus a margin. Edges are checked every
+  `path_resolution` rad, so between checks a link can graze a sphere (by
+  well under a millimetre on the Panda demo) or skip a very small one.
+- The RRT* path is the first one found unless `search_until_max_iter=True`;
+  it is jagged (waypoints up to `expand_dis` apart) and usually 20-50 %
+  longer than the straight joint-space line. `cost` is its joint-space
+  length in radians.
+- `variant="upstream"` reproduces PythonRobotics exactly, defects
+  included: only the joint origins are collision checked (links may cut
+  through a sphere), nodes stop up to `path_resolution` short of their
+  target, and rewiring leaves stale costs. Use it only to compare numbers.

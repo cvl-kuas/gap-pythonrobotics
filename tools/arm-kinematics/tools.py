@@ -1,18 +1,20 @@
 """arm-kinematics tool bundle — serial-arm kinematics from PythonRobotics.
 
 Thin typed ``@tool`` wrappers; the algorithms live in ``_planar.py`` (planar
-N-link arms), ``_dh.py`` (Denavit-Hartenberg chains) and ``_cspace.py``
-(joint-space obstacle navigation). Pure numpy, CPU only.
+N-link arms), ``_dh.py`` (Denavit-Hartenberg chains), ``_cspace.py``
+(joint-space obstacle navigation) and ``_rrt_star.py`` (RRT* for a DH arm
+among spheres). Pure numpy, CPU only.
 """
 
 from __future__ import annotations
 
+import math
 from typing import TypedDict
 
 import numpy as np
 from gap_core.tools import tool
 
-from . import _cspace, _dh, _planar
+from . import _cspace, _dh, _planar, _rrt_star
 
 _TAGS = ("kinematics", "cpu")
 _PLAN_TAGS = ("planning", "kinematics", "cpu")
@@ -66,6 +68,14 @@ class DhIK(TypedDict):
 class JointPath(TypedDict):
     found: bool  # True iff a collision-free joint path was found
     path: list[list[float]]  # [[theta1, theta2], ...] rad, start → goal, one grid step apart; [] when not found
+    reason: str  # "ok", or why no path was returned
+
+
+class RrtStarPath(TypedDict):
+    found: bool  # True iff a collision-free joint path to the goal was found
+    path: list[list[float]]  # joint vectors [rad], start → goal; [] when not found
+    cost: float  # joint-space length of `path` [rad] (0.0 when not found)
+    iterations: int  # RRT* iterations (samples) used
     reason: str  # "ok", or why no path was returned
 
 
@@ -292,3 +302,88 @@ def joint_space_plan(
         return {"found": False, "path": [],
                 "reason": "no path: goal is unreachable from start in joint space"}
     return {"found": True, "path": _cspace.unwrap_route(route, m), "reason": "ok"}
+
+
+@tool(name="arm-kinematics.rrt_star_joint_plan",
+      summary="RRT* joint-space path for an N-joint DH arm among spherical obstacles.",
+      tags=_PLAN_TAGS)
+def rrt_star_joint_plan(
+    dh_params: list[list[float]],
+    start: list[float],
+    goal: list[float],
+    obstacles: list[list[float]],
+    joint_limits: list[list[float]] | None = None,
+    expand_dis: float = 0.3,
+    path_resolution: float = 0.1,
+    goal_sample_rate: float = 20.0,
+    max_iter: int = 200,
+    connect_circle_dist: float = 50.0,
+    search_until_max_iter: bool = False,
+    variant: str = "standard",
+    seed: int | None = None,
+) -> RrtStarPath:
+    """Sampling-based joint-space planner for a serial arm given by a DH table.
+
+    Args:
+        dh_params: ``[[theta, alpha, a, d], ...]`` as for
+            ``arm-kinematics.dh_fk``, one row per revolute joint.
+        start: Start joint angles [rad], one per joint.
+        goal: Goal joint angles [rad].
+        obstacles: ``[[x, y, z, radius], ...]`` spheres in the base frame [m].
+        joint_limits: ``[[lower, upper], ...]`` per joint [rad], or a single
+            ``[lower, upper]`` pair for all joints; the sampling box.
+            Defaults to ``[-pi, pi]`` for every joint.
+        expand_dis: Largest joint-space step when extending the tree [rad];
+            also the radius within which the goal is connected.
+        path_resolution: Spacing of the collision checks along an edge [rad].
+        goal_sample_rate: Percentage (0-100) of samples that are the goal.
+        max_iter: Maximum number of samples.
+        connect_circle_dist: RRT* neighbourhood constant; the rewiring
+            radius is ``min(this * sqrt(log(n) / n), expand_dis)``.
+        search_until_max_iter: Keep sampling after the first solution to
+            shorten the path, instead of returning it at once.
+        variant: ``"standard"`` (links are collision checked as segments,
+            exact steering, in-place rewiring) or ``"upstream"``
+            (PythonRobotics statement for statement: only the joint origins
+            are collision checked, nodes stop short of their target, stale
+            rewiring).
+        seed: Seed of the random generator; ``None`` is not reproducible.
+
+    The path is piecewise linear in joint space with waypoints up to
+    ``expand_dis`` apart, start and goal included. Running out of
+    iterations, or a start/goal that collides or lies outside the limits,
+    returns ``found: False`` with a ``reason``.
+    """
+    table = _dh.check_dh(dh_params)
+    n = table.shape[0]
+    start_q = _planar._vector(start, "start", size=n)
+    goal_q = _planar._vector(goal, "goal", size=n)
+    spheres = _rrt_star.check_spheres(obstacles)
+    if joint_limits is None:
+        limits = np.tile([-math.pi, math.pi], (n, 1))
+    else:
+        limits = np.asarray(joint_limits, dtype=float)
+        if limits.shape == (2,):
+            limits = np.tile(limits, (n, 1))
+        if limits.shape != (n, 2) or not np.all(np.isfinite(limits)) \
+                or np.any(limits[:, 0] >= limits[:, 1]):
+            raise ValueError("joint_limits must be [lower, upper] (lower < upper) per joint")
+    for name, value in (("expand_dis", expand_dis), ("path_resolution", path_resolution),
+                        ("connect_circle_dist", connect_circle_dist)):
+        if not (math.isfinite(value) and value > 0):
+            raise ValueError(f"{name} must be > 0")
+    if not 0 <= goal_sample_rate <= 100:
+        raise ValueError("goal_sample_rate must be a percentage in [0, 100]")
+    if int(max_iter) != max_iter or max_iter < 0:
+        raise ValueError("max_iter must be an integer >= 0")
+    if variant not in ("standard", "upstream"):
+        raise ValueError('variant must be "standard" or "upstream"')
+
+    found, path, iterations, reason = _rrt_star.plan(
+        table, start_q, goal_q, spheres, limits, float(expand_dis), float(path_resolution),
+        goal_sample_rate, float(connect_circle_dist), int(max_iter),
+        bool(search_until_max_iter), variant, seed)
+    points = [_floats(q) for q in path]
+    cost = float(sum(math.dist(a, b) for a, b in zip(points, points[1:], strict=False)))
+    return {"found": found, "path": points, "cost": cost, "iterations": int(iterations),
+            "reason": reason}
