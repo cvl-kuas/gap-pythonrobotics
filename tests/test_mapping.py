@@ -792,3 +792,232 @@ def test_sampling_invalid_arguments_raise(tool_registry):
     ):
         with pytest.raises(ValueError):
             tool_registry.invoke("mapping.point_cloud_sampling", None, points=cloud, **kwargs)
+
+
+# ------------------------------------------------------------ grid_map_lib ----
+# Measured with upstream Mapping/grid_map_lib/grid_map_lib.py ``GridMap``.
+
+GRID_MAP_TOOLS = [
+    "mapping.grid_map_create",
+    "mapping.grid_map_set_polygon",
+    "mapping.grid_map_set_points",
+    "mapping.grid_map_expand",
+    "mapping.grid_map_query",
+]
+
+#: The polygon of upstream's ``polygon_set_demo`` (first vertex not repeated)
+#: on ``GridMap(600, 290, 0.7, 60.0, 30.5)``.
+DEMO_POLYGON = [[0.0, 0.0], [4.35, -4.15], [20.0, -20.0], [50.0, 0.0], [100.0, 30.0],
+                [130.0, 60.0], [40.0, 80.0]]
+#: Cells set to 1.0 by ``set_value_from_polygon``: {(ring closed, inside): count}.
+#: "Closed" is upstream given the ring with the first vertex repeated; "open"
+#: is the demo as written, where upstream ignores the closing edge.
+UPSTREAM_DEMO_POLYGON_COUNTS = {
+    (False, False): 160493, (False, True): 13507, (True, False): 161143, (True, True): 12857}
+
+#: Triangle on ``GridMap(12, 10, 1.0, 0.0, 0.0)``, inside=True: cells set.
+TRIANGLE = [[-4.0, -3.0], [4.5, -2.0], [0.5, 4.0]]
+UPSTREAM_TRIANGLE_OPEN = [
+    [2, 0], [2, 1], [3, 0], [3, 1], [4, 0], [4, 1], [5, 0], [5, 1], [6, 3], [6, 4], [6, 5],
+    [6, 6], [6, 7], [6, 8], [7, 3], [7, 4], [7, 5], [7, 6], [8, 3], [8, 4], [8, 5], [9, 3]]
+UPSTREAM_TRIANGLE_CLOSED = [
+    [2, 2], [3, 2], [3, 3], [4, 2], [4, 3], [4, 4], [4, 5], [5, 2], [5, 3], [5, 4], [5, 5],
+    [5, 6], [6, 3], [6, 4], [6, 5], [6, 6], [6, 7], [6, 8], [7, 3], [7, 4], [7, 5], [7, 6],
+    [8, 3], [8, 4], [8, 5], [9, 3]]
+
+#: ``position_set_demo``: ``GridMap(100, 120, 0.5, 10.0, -0.5)`` and the cells it sets.
+DEMO_POSITIONS = [[10.1, -1.1], [10.1, -0.1], [10.1, 1.1], [11.1, 0.1], [10.1, 0.1], [9.1, 0.1]]
+UPSTREAM_DEMO_POSITION_CELLS = [[48, 61], [50, 58], [50, 60], [50, 61], [50, 63], [52, 61]]
+
+#: ``GridMap(4, 3, 1.0, 2.0, 1.5)`` (covers [0, 4] x [0, 3]): of these points
+#: upstream's ``set_value_from_xy_pos`` only writes the cells below, because it
+#: refuses row/column 0.
+EDGE_POINTS = [[0.5, 1.5], [1.5, 0.5], [2.5, 1.5], [4.5, 0.5], [4.5, 2.5], [1.5, 3.5],
+               [-0.5, 1.5], [5.5, 1.5], [3.5, 2.5]]
+UPSTREAM_EDGE_CELLS = [[2, 1], [3, 2]]
+#: Same map with cell (ix, iy) holding ``iy * 4 + ix``: (value, occupied at
+#: threshold 6.0) upstream returns at these points. The third point is one
+#: cell beyond the right edge and reads cell (0, 1).
+QUERY_POINTS = [[0.5, 0.5], [3.5, 2.5], [4.5, 0.5], [4.5, 2.5], [1.5, 3.5], [-0.5, 1.5],
+                [5.5, 1.5], [2.0, 1.0]]
+UPSTREAM_QUERY = [(0.0, False), (11.0, True), (4.0, False), (None, True), (None, True),
+                  (None, True), (None, True), (6.0, True)]
+
+#: ``expand_grid()`` (occupied value 1.0): grids [ix][iy] before and after.
+EXPAND_CENTRE = [[0.0] * 6, [0.0] * 6, [0.0] * 6, [0.0, 0.0, 1.0, 0.0, 0.0, 0.0], [0.0] * 6,
+                 [0.0] * 6, [0.0] * 6]
+UPSTREAM_EXPAND_CENTRE = [
+    [0.0] * 6, [0.0] * 6, [0.0, 1.0, 1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 1.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 1.0, 0.0, 0.0], [0.0] * 6, [0.0] * 6]
+EXPAND_EDGES = [[0.0, 1.0, 0.0, 0.0], [0.0] * 4, [0.0] * 4, [0.0] * 4, [0.0, 0.0, 2.0, 0.0]]
+UPSTREAM_EXPAND_EDGES = [[1.0, 1.0, 1.0, 2.0], [0.0, 1.0, 1.0, 0.0], [0.0] * 4,
+                         [0.0, 2.0, 2.0, 0.0], [1.0, 2.0, 2.0, 2.0]]
+EXPAND_MIXED = [[0.5, 0.0, 0.0, 0.0, 0.0], [0.0] * 5, [0.0, 0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 3.0, 0.0, 0.0], [0.0] * 5, [0.0] * 5]
+UPSTREAM_EXPAND_MIXED = [
+    [0.5, 0.0, 0.0, 0.0, 0.0], [0.0, 1.0, 1.0, 0.0, 0.0], [0.0, 3.0, 3.0, 1.0, 0.0],
+    [0.0, 3.0, 1.0, 3.0, 0.0], [0.0, 0.0, 3.0, 3.0, 0.0], [0.0] * 5]
+
+
+def _gm(reg, name, **kwargs):
+    return reg.invoke("mapping.grid_map_" + name, None, **kwargs)
+
+
+def _set_cells(out, value=1.0):
+    return [[int(i), int(j)] for i, j in zip(*np.nonzero(np.array(out["grid"]) == value),
+                                             strict=True)]
+
+
+@pytest.mark.parametrize("name", GRID_MAP_TOOLS)
+def test_grid_map_tools_registered(tool_registry, name):
+    desc = tool_registry.get(name)
+    assert desc.summary and set(desc.tags) == {"mapping", "cpu"}
+    assert ("width" if name.endswith("create") else "grid") in desc.schema.inputs
+    assert desc.schema.outputs
+
+
+def test_grid_map_create_follows_the_bundle_convention(tool_registry):
+    out = _gm(tool_registry, "create", width=4, height=3, resolution=0.5, center=[1.0, -2.0],
+              init_value=0.25)
+    assert out["shape"] == [4, 3] and out["resolution"] == 0.5
+    assert np.array(out["grid"]).shape == (4, 3) and set(np.ravel(out["grid"])) == {0.25}
+    # The map covers centre +- size/2; origin is the centre of cell (0, 0).
+    assert out["origin"] == pytest.approx([1.0 - 1.0 + 0.25, -2.0 - 0.75 + 0.25])
+    assert _gm(tool_registry, "create", width=2, height=2, resolution=1.0)["origin"] == [-0.5, -0.5]
+
+
+@pytest.mark.parametrize("closed", [False, True])
+@pytest.mark.parametrize("inside", [False, True])
+def test_grid_map_set_polygon_matches_upstream_demo(tool_registry, closed, inside):
+    base = _gm(tool_registry, "create", width=600, height=290, resolution=0.7,
+               center=[60.0, 30.5])
+    out = _gm(tool_registry, "set_polygon", grid=base["grid"], origin=base["origin"],
+              resolution=0.7, polygon=DEMO_POLYGON, inside=inside, close_polygon=closed)
+    want = UPSTREAM_DEMO_POLYGON_COUNTS[(closed, inside)]
+    assert int(np.sum(out["grid"])) == want and out["changed"] == want
+    assert out["shape"] == [600, 290] and out["origin"] == base["origin"]
+    if closed:  # repeating the first vertex is the same polygon
+        ring = _gm(tool_registry, "set_polygon", grid=base["grid"], origin=base["origin"],
+                   resolution=0.7, polygon=DEMO_POLYGON + DEMO_POLYGON[:1], inside=inside,
+                   close_polygon=False)
+        assert ring["grid"] == out["grid"]
+
+
+def test_grid_map_set_polygon_cells_match_upstream_and_geometry(tool_registry):
+    base = _gm(tool_registry, "create", width=12, height=10, resolution=1.0)
+    kwargs = dict(grid=base["grid"], origin=base["origin"], resolution=1.0, polygon=TRIANGLE)
+    open_ring = _gm(tool_registry, "set_polygon", close_polygon=False, **kwargs)
+    assert _set_cells(open_ring) == UPSTREAM_TRIANGLE_OPEN
+    closed = _gm(tool_registry, "set_polygon", **kwargs)
+    assert _set_cells(closed) == UPSTREAM_TRIANGLE_CLOSED
+
+    # Ground truth for the default: exactly the cell centres inside the triangle.
+    def side(p, a, b):
+        return (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+
+    a, b, c = TRIANGLE
+    inside = []
+    for ix in range(12):
+        for iy in range(10):
+            p = _cell_centre(closed, ix, iy)
+            if min(side(p, a, b), side(p, b, c), side(p, c, a)) > 0:
+                inside.append([ix, iy])
+    assert _set_cells(closed) == inside and _set_cells(open_ring) != inside
+    # inside=False is the complement; other values are kept.
+    outside = _gm(tool_registry, "set_polygon", inside=False, value=7.0, **kwargs)
+    assert outside["changed"] == 120 - len(inside)
+    assert sorted(_set_cells(outside, 0.0)) == inside
+
+
+def test_grid_map_set_points_matches_upstream(tool_registry):
+    base = _gm(tool_registry, "create", width=100, height=120, resolution=0.5,
+               center=[10.0, -0.5])
+    for bounds in ("strict", "upstream"):
+        out = _gm(tool_registry, "set_points", grid=base["grid"], origin=base["origin"],
+                  resolution=0.5, points=DEMO_POSITIONS, index_bounds=bounds)
+        assert _set_cells(out) == UPSTREAM_DEMO_POSITION_CELLS and out["changed"] == 6
+        for p, cell in zip(sorted(DEMO_POSITIONS), _set_cells(out), strict=True):
+            assert max(abs(np.subtract(_cell_centre(out, *cell), p))) <= 0.25 + 1e-9
+    small = _gm(tool_registry, "create", width=4, height=3, resolution=1.0, center=[2.0, 1.5])
+    kwargs = dict(grid=small["grid"], origin=small["origin"], resolution=1.0, points=EDGE_POINTS)
+    assert _set_cells(_gm(tool_registry, "set_points", index_bounds="upstream",
+                          **kwargs)) == UPSTREAM_EDGE_CELLS
+    # Default: every point that lies on the map is written, row/column 0 included.
+    assert _set_cells(_gm(tool_registry, "set_points", **kwargs)) == [
+        [0, 1], [1, 0], [2, 1], [3, 2]]
+
+
+def test_grid_map_query_matches_upstream(tool_registry):
+    grid = [[float(iy * 4 + ix) for iy in range(3)] for ix in range(4)]
+    kwargs = dict(grid=grid, origin=[0.5, 0.5], resolution=1.0, points=QUERY_POINTS,
+                  occupied_value=6.0)
+    out = _gm(tool_registry, "query", index_bounds="upstream", **kwargs)
+    assert list(zip(out["values"], out["occupied"], strict=True)) == UPSTREAM_QUERY
+    out = _gm(tool_registry, "query", **kwargs)
+    assert out["indices"] == [[0, 0], [3, 2], [4, 0], [4, 2], [1, 3], [-1, 1], [5, 1], [2, 1]]
+    assert out["inside"] == [True, True, False, False, False, False, False, True]
+    # Default: a point beyond the edge has no value (upstream reads cell (0, 1) there).
+    assert out["values"] == [0.0, 11.0, None, None, None, None, None, 6.0]
+    assert out["occupied"] == [False, True, True, True, True, True, True, True]
+
+
+@pytest.mark.parametrize("before, after", [
+    (EXPAND_CENTRE, UPSTREAM_EXPAND_CENTRE), (EXPAND_EDGES, UPSTREAM_EXPAND_EDGES),
+    (EXPAND_MIXED, UPSTREAM_EXPAND_MIXED)])
+def test_grid_map_expand_upstream_mode_matches_upstream(tool_registry, before, after):
+    out = _gm(tool_registry, "expand", grid=before, mode="upstream")
+    assert out["grid"] == after
+    assert out["changed"] == int(np.count_nonzero(np.array(after) != np.array(before)))
+
+
+@pytest.mark.parametrize("mode, reach", [("8-connected", 1.5), ("4-connected", 1.0)])
+@pytest.mark.parametrize("before", [EXPAND_CENTRE, EXPAND_EDGES, EXPAND_MIXED])
+def test_grid_map_expand_is_a_one_cell_dilation(tool_registry, before, mode, reach):
+    out = _gm(tool_registry, "expand", grid=before, mode=mode, origin=[1.0, 2.0], resolution=0.5)
+    assert out["origin"] == [1.0, 2.0] and out["resolution"] == 0.5
+    grid, src = np.array(out["grid"]), np.array(before)
+    seeds = [(i, j) for i, j in zip(*np.nonzero(src >= 1.0), strict=True)]
+    for ix in range(src.shape[0]):
+        for iy in range(src.shape[1]):
+            near = [src[i, j] for i, j in seeds if math.dist((i, j), (ix, iy)) <= reach]
+            if src[ix, iy] >= 1.0 or not near:
+                assert grid[ix, iy] == src[ix, iy]  # occupied and far cells are untouched
+            else:
+                assert grid[ix, iy] == max(near)  # no wrap-around, largest neighbour wins
+
+
+def test_grid_map_tools_reject_bad_input_and_do_not_mutate(tool_registry):
+    base = _gm(tool_registry, "create", width=6, height=5, resolution=1.0)
+    grid, origin = base["grid"], base["origin"]
+    square = [[-2.0, -2.0], [2.0, -2.0], [2.0, 2.0], [-2.0, 2.0]]
+    frozen = (np.array(grid).tolist(), list(origin), [list(p) for p in square])
+    filled = _gm(tool_registry, "set_polygon", grid=grid, origin=origin, resolution=1.0,
+                 polygon=square)
+    _gm(tool_registry, "set_points", grid=grid, origin=origin, resolution=1.0, points=square)
+    _gm(tool_registry, "expand", grid=filled["grid"], origin=origin)
+    _gm(tool_registry, "query", grid=grid, origin=origin, resolution=1.0, points=square)
+    assert (grid, origin, square) == frozen and filled["changed"] == 16
+    # A polygon that misses the map is a clean no-op.
+    far = [[50.0, 50.0], [60.0, 50.0], [55.0, 60.0]]
+    assert _gm(tool_registry, "set_polygon", grid=grid, origin=origin, resolution=1.0,
+               polygon=far)["changed"] == 0
+    bad_calls = [
+        ("create", dict(width=0, height=3, resolution=1.0)),
+        ("create", dict(width=3, height=3, resolution=0.0)),
+        ("create", dict(width=3, height=3, resolution=1.0, center=[0.0])),
+        ("set_polygon", dict(grid=grid, origin=origin, resolution=1.0, polygon=square[:2])),
+        ("set_polygon", dict(grid=grid, origin=origin, resolution=-1.0, polygon=square)),
+        ("set_polygon", dict(grid=[], origin=origin, resolution=1.0, polygon=square)),
+        ("set_polygon", dict(grid=[[0.0, 1.0], [0.0]], origin=origin, resolution=1.0,
+                             polygon=square)),
+        ("set_points", dict(grid=grid, origin=origin, resolution=1.0, points=[])),
+        ("set_points", dict(grid=grid, origin=origin, resolution=1.0, points=square,
+                            index_bounds="loose")),
+        ("expand", dict(grid=grid, mode="6-connected")),
+        ("expand", dict(grid=[[float("nan")]])),
+        ("query", dict(grid=grid, origin=[0.0, 0.0, 0.0], resolution=1.0, points=square)),
+        ("query", dict(grid=grid, origin=origin, resolution=1.0, points=[[0.0, 0.0, 0.0]])),
+    ]
+    for name, kwargs in bad_calls:
+        with pytest.raises(ValueError):
+            _gm(tool_registry, name, **kwargs)

@@ -1,9 +1,9 @@
 """mapping tool bundle — grid maps and structure extraction from PythonRobotics.
 
 Thin typed ``@tool`` wrappers; the algorithms live in ``_grids.py`` (grid
-maps), ``_shapes.py`` (clustering, circle and rectangle fitting) and
-``_clouds.py`` (NDT, normals, point-cloud sampling). Pure numpy/scipy, CPU
-only.
+maps), ``_grid_map_lib.py`` (grid map editing and queries), ``_shapes.py``
+(clustering, circle and rectangle fitting) and ``_clouds.py`` (NDT, normals,
+point-cloud sampling). Pure numpy/scipy, CPU only.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from typing import TypedDict
 import numpy as np
 from gap_core.tools import tool
 
-from . import _clouds, _grids, _shapes
+from . import _clouds, _grid_map_lib, _grids, _shapes
 
 _TAGS = ("mapping", "cpu")
 
@@ -91,6 +91,21 @@ class SampledPoints(TypedDict):
     indices: list[int]  # input indices of the sampled points; [] for "voxel" (points are voxel means)
     complete: bool  # False when "poisson_disk" found fewer than n_points points
     reason: str  # "ok", or why fewer points were returned
+
+
+class GridMapEdit(TypedDict):
+    grid: list[list[float]]  # the edited copy of the grid, indexed [ix][iy]
+    origin: list[float]  # [x, y] centre of cell (0, 0) [m] (as passed in)
+    resolution: float  # cell size [m] (as passed in)
+    shape: list[int]  # [nx, ny] number of cells along x and y
+    changed: int  # number of cells whose value differs from the input grid
+
+
+class GridMapQuery(TypedDict):
+    indices: list[list[int]]  # [ix, iy] cell index of every point (may lie outside the grid)
+    inside: list[bool]  # True iff the point falls on a cell of the grid
+    values: list[float | None]  # cell value at every point; None outside the grid
+    occupied: list[bool]  # value >= occupied_value; True outside the grid (upstream's rule)
 
 
 def _grid_out(grid: np.ndarray, origin, resolution) -> GridMap:
@@ -392,3 +407,160 @@ def point_cloud_sampling(
         f"only {len(ids)} of {n_points} points are at least min_distance apart "
         f"after {max_iter} draws")
     return {"points": pts[ids].tolist(), "indices": ids, "complete": complete, "reason": reason}
+
+
+@tool(name="mapping.grid_map_create",
+      summary="Empty (constant-valued) 2D grid map of a given size, resolution and centre.",
+      tags=_TAGS)
+def grid_map_create(
+    width: int,
+    height: int,
+    resolution: float,
+    center: list[float] | None = None,
+    init_value: float = 0.0,
+) -> GridMap:
+    """A ``width`` x ``height`` grid filled with ``init_value`` (PythonRobotics ``GridMap``).
+
+    The grid covers ``center +- [width, height] * resolution / 2``; the
+    returned ``origin`` is the centre of cell ``(0, 0)``, half a cell inside
+    that rectangle's lower-left corner.
+
+    Args:
+        width: Number of cells along x.
+        height: Number of cells along y.
+        resolution: Cell size [m].
+        center: ``[x, y]`` centre of the map [m]; ``None`` is ``[0, 0]``.
+        init_value: Value of every cell.
+    """
+    grid, origin = _grid_map_lib.create(width, height, resolution, center, init_value)
+    return _grid_out(grid, origin, resolution)
+
+
+def _edit_out(new: np.ndarray, old, origin, resolution) -> GridMapEdit:
+    changed = int(np.count_nonzero(new != _grid_map_lib.read_grid(old)))
+    return {**_grid_out(new, origin, resolution), "changed": changed}
+
+
+@tool(name="mapping.grid_map_set_polygon",
+      summary="Set every grid cell whose centre is inside (or outside) a polygon to a value.",
+      tags=_TAGS)
+def grid_map_set_polygon(
+    grid: list[list[float]],
+    origin: list[float],
+    resolution: float,
+    polygon: list[list[float]],
+    value: float = 1.0,
+    inside: bool = True,
+    close_polygon: bool = True,
+) -> GridMapEdit:
+    """Rasterise a polygon into a grid (PythonRobotics ``set_value_from_polygon``).
+
+    A cell is inside when its centre is (even-odd rule), so the polygon may
+    be concave and its winding does not matter.
+
+    Args:
+        grid: Grid indexed ``[ix][iy]``; it is not modified.
+        origin: ``[x, y]`` centre of cell ``(0, 0)`` [m].
+        resolution: Cell size [m].
+        polygon: ``[[x, y], ...]`` vertices [m], at least 3; repeating the
+            first vertex at the end is optional.
+        value: Value written to the selected cells.
+        inside: ``True`` writes the cells inside the polygon, ``False`` the
+            cells outside it.
+        close_polygon: ``True`` closes the ring. ``False`` reproduces
+            PythonRobotics, which drops the edge from the last vertex back to
+            the first unless the first vertex is repeated.
+    """
+    new, _ = _grid_map_lib.set_polygon(grid, origin, resolution, polygon, value, inside,
+                                       close_polygon)
+    return _edit_out(new, grid, origin, resolution)
+
+
+@tool(name="mapping.grid_map_set_points",
+      summary="Set the grid cells that contain the given 2D points to a value.",
+      tags=_TAGS)
+def grid_map_set_points(
+    grid: list[list[float]],
+    origin: list[float],
+    resolution: float,
+    points: list[list[float]],
+    value: float = 1.0,
+    index_bounds: str = "strict",
+) -> GridMapEdit:
+    """Mark the cells under points (PythonRobotics ``set_value_from_xy_pos``).
+
+    Points outside the grid are ignored.
+
+    Args:
+        grid: Grid indexed ``[ix][iy]``; it is not modified.
+        origin: ``[x, y]`` centre of cell ``(0, 0)`` [m].
+        resolution: Cell size [m].
+        points: ``[[x, y], ...]`` positions [m].
+        value: Value written to the cells.
+        index_bounds: ``"strict"`` writes exactly the cells of the grid.
+            ``"upstream"`` reproduces PythonRobotics: points in row or
+            column 0 are skipped, and points up to one cell beyond the upper
+            edges wrap onto another cell.
+    """
+    new, _ = _grid_map_lib.set_points(grid, origin, resolution, points, value, index_bounds)
+    return _edit_out(new, grid, origin, resolution)
+
+
+@tool(name="mapping.grid_map_expand",
+      summary="Grow the occupied cells of a grid by one cell (obstacle inflation).",
+      tags=_TAGS)
+def grid_map_expand(
+    grid: list[list[float]],
+    occupied_value: float = 1.0,
+    mode: str = "8-connected",
+    origin: list[float] | None = None,
+    resolution: float = 1.0,
+) -> GridMapEdit:
+    """One-cell dilation of the occupied cells (PythonRobotics ``expand_grid``).
+
+    Every free cell next to an occupied one takes the largest value of its
+    occupied neighbours; occupied cells keep their value. Call it ``n`` times
+    to inflate by ``n`` cells.
+
+    Args:
+        grid: Grid indexed ``[ix][iy]``; it is not modified.
+        occupied_value: A cell is occupied when its value is ``>=`` this.
+        mode: ``"8-connected"`` (default), ``"4-connected"``, or
+            ``"upstream"`` for PythonRobotics' pattern: six of the eight
+            neighbours, wrapping around the left/right edges, later cells
+            overwriting earlier ones.
+        origin: ``[x, y]`` centre of cell ``(0, 0)`` [m]; only copied to the
+            result (``None`` is ``[0, 0]``).
+        resolution: Cell size [m]; only copied to the result.
+    """
+    new = _grid_map_lib.expand(grid, occupied_value, mode)
+    return _edit_out(new, grid, [0.0, 0.0] if origin is None else origin, resolution)
+
+
+@tool(name="mapping.grid_map_query",
+      summary="Cell index, value and occupied flag of a grid at 2D positions.",
+      tags=_TAGS)
+def grid_map_query(
+    grid: list[list[float]],
+    origin: list[float],
+    resolution: float,
+    points: list[list[float]],
+    occupied_value: float = 1.0,
+    index_bounds: str = "strict",
+) -> GridMapQuery:
+    """Look a grid up at positions (PythonRobotics ``get_xy_index_from_xy_pos``,
+    ``get_value_from_xy_index`` and ``check_occupied_from_xy_index``).
+
+    Args:
+        grid: Grid indexed ``[ix][iy]``.
+        origin: ``[x, y]`` centre of cell ``(0, 0)`` [m].
+        resolution: Cell size [m].
+        points: ``[[x, y], ...]`` positions [m].
+        occupied_value: A cell is occupied when its value is ``>=`` this.
+        index_bounds: ``"strict"``: points outside the grid have no value.
+            ``"upstream"`` reproduces PythonRobotics, where a point up to one
+            cell beyond the upper x edge reads the first cell of the next row.
+    """
+    indices, values, occupied, inside = _grid_map_lib.query(
+        grid, origin, resolution, points, occupied_value, index_bounds)
+    return {"indices": indices, "inside": inside, "values": values, "occupied": occupied}
