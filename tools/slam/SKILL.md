@@ -124,9 +124,12 @@ g = ctx.tool("slam.graph_slam",
   `observation_noise_std` to your sensors. In `ekf_slam_step` the default
   bearing std is 0.5 rad because upstream reuses its motion covariance for
   observations.
-- `ekf_slam_step` reproduces upstream exactly, including its covariance
-  prediction `Gᵀ P G` (the textbook form is `G P Gᵀ`). The estimate is
-  usable, but `P` is not a calibrated covariance.
+- `ekf_slam_step` predicts the covariance as `G P Gᵀ + Q` by default
+  (`covariance_prediction="textbook"`). PythonRobotics itself computes
+  `Gᵀ P G + Q`; pass `covariance_prediction="upstream"` to reproduce its
+  numbers exactly. In that mode yaw uncertainty never grows the x/y
+  uncertainty, so `P` is not a calibrated covariance — use it only for
+  comparison with upstream.
 - `icp_matching` deliberately differs from upstream in two places: the
   per-iteration transforms are composed in the order that actually aligns
   the clouds (upstream's returned translation is off whenever more than one

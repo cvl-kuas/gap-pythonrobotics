@@ -2,7 +2,7 @@
 
 How a PythonRobotics algorithm becomes a GaP bundle in this registry. The
 GaP side of the contract (SKILL.md frontmatter, `@tool`, `gap skills check`)
-is documented in graph-as-policy's `docs/skills.md`; this file only records
+is documented in [graph-as-policy](https://github.com/graph-robots/graph-as-policy)'s `docs/skills.md`; this file only records
 the choices specific to this port. `tools/grid-planning/` is the reference
 bundle.
 
@@ -35,6 +35,11 @@ in `pyproject.toml` (`[]` when numpy/scipy suffice).
   are comparable; data-structure speed-ups (heaps, KD-trees, vectorising) are
   fine. Record deliberate deviations in the module docstring and in
   `## Gotchas`.
+- **Upstream bugs.** When upstream's formula is wrong, the correct one is
+  the default and upstream's stays selectable by an argument (for example
+  `slam.ekf_slam_step(covariance_prediction="upstream")`), so the port can
+  still be compared with upstream number for number. Test both: the
+  upstream mode against upstream, the default against ground truth.
 
 ## Data conventions
 

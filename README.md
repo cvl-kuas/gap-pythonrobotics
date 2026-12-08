@@ -1,10 +1,10 @@
 # gap-pythonrobotics
 
-[PythonRobotics](https://github.com/AtsushiSakai/PythonRobotics) のアルゴリズムを、GaP (Graph-as-Policy) から使えるツール／スキルバンドルとして移植したスキルレジストリです。描画とデモ用の `main()` を取り除き、状態を持たない型付き関数（`@tool`）として公開しています。依存は numpy / scipy のみです（`path-tracking` の MPC だけ cvxpy を使います）。
+[PythonRobotics](https://github.com/AtsushiSakai/PythonRobotics) のアルゴリズムを、[GaP (Graph-as-Policy)](https://github.com/graph-robots/graph-as-policy) から使えるツール／スキルバンドルとして移植したスキルレジストリです。描画とデモ用の `main()` を取り除き、状態を持たない型付き関数（`@tool`）として公開しています。依存は numpy / scipy のみです（`path-tracking` の MPC だけ cvxpy を使います）。
 
 ## 使い方
 
-GaP のチェックアウトの隣にクローンして、レジストリとして登録します。
+[graph-as-policy](https://github.com/graph-robots/graph-as-policy) のチェックアウトの隣にクローンして、レジストリとして登録します。
 
 ```bash
 git clone https://github.com/cvl-kuas/gap-pythonrobotics
@@ -38,7 +38,7 @@ if route["found"]:
 | [path-tracking](tools/path-tracking/) | Pure pursuit、Stanley、後輪フィードバック、LQR（操舵／速度+操舵）、線形化 MPC、move-to-pose、DWA、閉ループシミュレーション | `PathTracking/*`、`PathPlanning/DynamicWindowApproach` |
 | [localization](tools/localization/) | EKF、UKF、CKF、EnKF、パーティクルフィルタ、ヒストグラムフィルタ（各1ステップ） | `Localization/*` |
 | [mapping](tools/mapping/) | ガウス／レイキャスト／LiDAR 格子地図、距離場、NDT、k-means、円・矩形フィッティング、法線推定、点群サンプリング | `Mapping/*` |
-| [slam](tools/slam/) | ICP、EKF SLAM、FastSLAM 1.0 / 2.0、グラフベース SLAM | `SLAM/*` |
+| [slam](tools/slam/) | ICP、EKF SLAM（共分散予測は教科書式が既定、上流式も選択可）、FastSLAM 1.0 / 2.0、グラフベース SLAM | `SLAM/*` |
 | [arm-kinematics](tools/arm-kinematics/) | 2リンク解析 IK、N リンク平面 FK/IK、DH パラメータによる FK／ヤコビアン／IK、2リンクの関節空間経路計画 | `ArmNavigation/*` |
 
 各バンドルの `SKILL.md` に、ツールごとの引数・戻り値・注意点（上流との意図的な差分を含む）を書いています。

@@ -8,11 +8,19 @@ Copyright (c) 2016 - now Atsushi Sakai and other contributors (MIT).
 
 Same maths as upstream's ``ekf_slam`` (predict with a unicycle model, then
 for every observation: Mahalanobis nearest-landmark association, state
-augmentation for a new landmark, EKF update). Kept on purpose so results
-match upstream number for number:
+augmentation for a new landmark, EKF update).
 
-- the covariance prediction is ``G.T @ P @ G`` exactly as upstream writes it
-  (the textbook form is ``G @ P @ G.T``);
+The covariance prediction comes in two forms, chosen by
+``covariance_prediction``:
+
+- ``"textbook"`` (default): ``P <- G @ P @ G.T + Q``, the first-order
+  propagation of the covariance through the motion model;
+- ``"upstream"``: ``P <- G.T @ P @ G + Q``, exactly as upstream writes it.
+  With it the step matches upstream number for number, but ``P`` is not the
+  covariance of the predicted state (yaw uncertainty never reaches x/y).
+
+Kept from upstream in both modes:
+
 - a freshly initialised landmark is also used for an update in the same step;
 - yaw is wrapped to ``[-pi, pi)`` once, at the end of the step.
 
@@ -31,6 +39,7 @@ import numpy as np
 
 STATE_SIZE = 3  # [x, y, yaw]
 LM_SIZE = 2  # [x, y]
+COVARIANCE_PREDICTIONS = ("textbook", "upstream")
 
 
 def wrap(angle):
@@ -54,7 +63,8 @@ def _innovation(x, p, z, lm_id, r_obs):
 
 
 def ekf_slam_step(x, p, u, observations, dt, motion_noise_std, observation_noise_std,
-                  mahalanobis_gate, new_landmark_variance):
+                  mahalanobis_gate, new_landmark_variance,
+                  covariance_prediction="textbook"):
     """Returns ``(x, P, associations)``; ``associations[i]`` is the landmark
     index observation ``i`` was matched to (or created as)."""
     x = np.array(x, dtype=float).ravel()
@@ -76,6 +86,10 @@ def ekf_slam_step(x, p, u, observations, dt, motion_noise_std, observation_noise
     o_std = np.asarray(observation_noise_std, dtype=float).ravel()
     if m_std.shape != (3,) or o_std.shape != (2,):
         raise ValueError("motion_noise_std must have 3 entries and observation_noise_std 2")
+    if covariance_prediction not in COVARIANCE_PREDICTIONS:
+        raise ValueError(
+            f"covariance_prediction must be one of {COVARIANCE_PREDICTIONS}, "
+            f"got {covariance_prediction!r}")
     if dt <= 0:
         raise ValueError("dt must be > 0")
     if mahalanobis_gate <= 0 or new_landmark_variance <= 0:
@@ -94,7 +108,10 @@ def ekf_slam_step(x, p, u, observations, dt, motion_noise_std, observation_noise
     x[0] += dt * u[0] * math.cos(yaw)
     x[1] += dt * u[0] * math.sin(yaw)
     x[2] += dt * u[1]
-    p = g.T @ p @ g  # sic: upstream's form, see module docstring
+    if covariance_prediction == "textbook":
+        p = g @ p @ g.T
+    else:  # "upstream": sic, see module docstring
+        p = g.T @ p @ g
     p[0:3, 0:3] += q_motion
 
     # Update.

@@ -279,13 +279,14 @@ def test_icp_and_transform_reject_malformed_input(tool_registry):
 def test_ekf_slam_two_steps_match_upstream(tool_registry):
     u, z1, z2 = _ekf_inputs()
     s1 = tool_registry.invoke("slam.ekf_slam_step", None, x=[0.0, 0.0, 0.0],
-                              P=np.eye(3).tolist(), u=u, observations=z1, dt=0.1)
+                              P=np.eye(3).tolist(), u=u, observations=z1, dt=0.1,
+                              covariance_prediction="upstream")
     assert s1["n_landmarks"] == 3 and s1["associations"] == [0, 1, 2]
     assert s1["x"] == pytest.approx(UPSTREAM_EKF_X1, abs=1e-12)
     assert np.trace(s1["P"]) == pytest.approx(UPSTREAM_EKF_P1_TRACE, abs=1e-12)
 
     s2 = tool_registry.invoke("slam.ekf_slam_step", None, x=s1["x"], P=s1["P"], u=u,
-                              observations=z2, dt=0.1)
+                              observations=z2, dt=0.1, covariance_prediction="upstream")
     # Two re-observations are matched (to landmarks 0 and 2), the third starts landmark 3.
     assert s2["associations"] == [0, 2, 3] and s2["n_landmarks"] == 4
     assert s2["x"] == pytest.approx(UPSTREAM_EKF_X2, abs=1e-12)
@@ -294,6 +295,120 @@ def test_ekf_slam_two_steps_match_upstream(tool_registry):
     assert s2["pose"] == s2["x"][:3]
     assert np.array(s2["landmarks"]).ravel().tolist() == s2["x"][3:]
     assert np.array(s2["P"]).shape == (11, 11)
+
+
+def test_ekf_slam_default_is_textbook_and_differs_from_upstream(tool_registry):
+    u, z1, _ = _ekf_inputs()
+    kwargs = dict(x=[0.0, 0.0, 0.3], P=np.diag([0.1, 0.2, 0.3]).tolist(), u=u,
+                  observations=z1, dt=0.1)
+    default = tool_registry.invoke("slam.ekf_slam_step", None, **kwargs)
+    textbook = tool_registry.invoke("slam.ekf_slam_step", None,
+                                    covariance_prediction="textbook", **kwargs)
+    upstream = tool_registry.invoke("slam.ekf_slam_step", None,
+                                    covariance_prediction="upstream", **kwargs)
+    assert default == textbook
+    assert not np.allclose(textbook["P"], upstream["P"])
+    with pytest.raises(ValueError, match="covariance_prediction"):
+        tool_registry.invoke("slam.ekf_slam_step", None, covariance_prediction="joseph", **kwargs)
+
+
+def _ekf_predict_case():
+    x0 = np.array([1.0, 2.0, 0.7])
+    a = np.array([[0.3, 0.05, 0.01], [0.05, 0.2, -0.02], [0.01, -0.02, 0.05]])
+    return x0, a @ a.T, [10.0, 0.2], 1.0
+
+
+def test_ekf_slam_textbook_prediction_is_g_p_gt_plus_q(tool_registry):
+    x0, p0, u, dt = _ekf_predict_case()
+    q_std = [0.1, 0.2, 0.05]
+    g = np.eye(3)
+    g[0, 2] = -dt * u[0] * math.sin(x0[2])
+    g[1, 2] = dt * u[0] * math.cos(x0[2])
+    kwargs = dict(x=x0.tolist(), P=p0.tolist(), u=u, observations=[], dt=dt,
+                  motion_noise_std=q_std)
+    textbook = tool_registry.invoke("slam.ekf_slam_step", None, **kwargs)
+    upstream = tool_registry.invoke("slam.ekf_slam_step", None,
+                                    covariance_prediction="upstream", **kwargs)
+    q = np.diag(np.square(q_std))
+    assert np.allclose(textbook["P"], g @ p0 @ g.T + q, atol=1e-12)
+    assert np.allclose(upstream["P"], g.T @ p0 @ g + q, atol=1e-12)
+    assert textbook["x"] == upstream["x"]  # the two forms only differ in P
+
+
+def test_ekf_slam_textbook_prediction_matches_monte_carlo(tool_registry):
+    """Push samples of N(x, P) through the motion model: their covariance is
+    what the prediction must return. Only the textbook form does."""
+    x0, p0, u, dt = _ekf_predict_case()
+    samples = np.random.default_rng(0).multivariate_normal(x0, p0, 200_000)
+    moved = np.column_stack([
+        samples[:, 0] + dt * u[0] * np.cos(samples[:, 2]),
+        samples[:, 1] + dt * u[0] * np.sin(samples[:, 2]),
+        samples[:, 2] + dt * u[1],
+    ])
+    empirical = np.cov(moved.T)
+    kwargs = dict(x=x0.tolist(), P=p0.tolist(), u=u, observations=[], dt=dt,
+                  motion_noise_std=[0.0, 0.0, 0.0])
+    textbook = tool_registry.invoke("slam.ekf_slam_step", None, **kwargs)
+    upstream = tool_registry.invoke("slam.ekf_slam_step", None,
+                                    covariance_prediction="upstream", **kwargs)
+    assert np.abs(np.array(textbook["P"]) - empirical).max() < 0.01
+    assert np.abs(np.array(upstream["P"]) - empirical).max() > 1.0
+
+
+def _ekf_closed_loop(tool_registry, mode, seed, n_steps=300, dt=0.1):
+    """Drive an arc past four landmarks with noisy odometry and sightings.
+
+    Returns (pose RMSE, dead-reckoning RMSE, mean NEES of the pose, final state).
+    """
+    landmarks = np.array([[10.0, -2.0], [15.0, 10.0], [3.0, 15.0], [-5.0, 20.0]])
+    rng = np.random.default_rng(seed)
+    truth, dead = np.zeros(3), np.zeros(3)
+    x, p = [0.0, 0.0, 0.0], (np.eye(3) * 1e-6).tolist()
+    err, err_dead, nees = [], [], []
+    out = None
+    for _ in range(n_steps):
+        truth = truth + dt * np.array([math.cos(truth[2]), math.sin(truth[2]), 0.1])
+        u = np.array([1.0, 0.1]) + rng.normal(0.0, [0.3, math.radians(10.0)])
+        dead = dead + dt * np.array([u[0] * math.cos(dead[2]), u[0] * math.sin(dead[2]), u[1]])
+        z = [[math.hypot(lx - truth[0], ly - truth[1]) + rng.normal(0.0, 0.1),
+              math.atan2(ly - truth[1], lx - truth[0]) - truth[2]
+              + rng.normal(0.0, math.radians(1.0))] for lx, ly in landmarks]
+        out = tool_registry.invoke(
+            "slam.ekf_slam_step", None, x=x, P=p, u=u.tolist(), observations=z, dt=dt,
+            motion_noise_std=[0.03, 0.03, math.radians(1.0)],
+            observation_noise_std=[0.2, math.radians(2.0)], mahalanobis_gate=13.8,
+            covariance_prediction=mode)
+        x, p = out["x"], out["P"]
+        e = np.array(x[:3]) - truth
+        e[2] = (e[2] + math.pi) % (2.0 * math.pi) - math.pi
+        err.append(math.hypot(e[0], e[1]))
+        err_dead.append(math.hypot(dead[0] - truth[0], dead[1] - truth[1]))
+        nees.append(float(e @ np.linalg.solve(np.array(p)[:3, :3], e)))
+    rmse = float(np.sqrt(np.mean(np.square(err))))
+    rmse_dead = float(np.sqrt(np.mean(np.square(err_dead))))
+    return rmse, rmse_dead, float(np.mean(nees)), out, landmarks
+
+
+def test_ekf_slam_textbook_closed_loop_tracks_and_maps(tool_registry):
+    all_nees = []
+    for seed in range(6):
+        rmse, rmse_dead, nees, out, landmarks = _ekf_closed_loop(tool_registry, "textbook", seed)
+        assert rmse < 0.6 and rmse < 0.5 * rmse_dead
+        assert out["n_landmarks"] == 4  # every sighting re-associated, no duplicates
+        assert np.linalg.norm(np.array(out["landmarks"]) - landmarks, axis=1).max() < 0.8
+        p = np.array(out["P"])
+        assert np.allclose(p, p.T, atol=1e-9)
+        assert np.linalg.eigvalsh((p + p.T) / 2.0).min() > 0.0
+        all_nees.append(nees)
+    # Consistency: the pose error is the size P says it is. For a consistent
+    # 3-DOF estimate the normalised estimation error squared averages 3.
+    assert 0.5 < np.mean(all_nees) < 6.0
+
+
+def test_ekf_slam_upstream_covariance_is_overconfident(tool_registry):
+    textbook = [_ekf_closed_loop(tool_registry, "textbook", s)[2] for s in range(6)]
+    upstream = [_ekf_closed_loop(tool_registry, "upstream", s)[2] for s in range(6)]
+    assert np.mean(upstream) > 3.0 * np.mean(textbook)
 
 
 def test_ekf_slam_observations_shrink_uncertainty(tool_registry):

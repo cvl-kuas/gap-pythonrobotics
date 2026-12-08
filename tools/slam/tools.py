@@ -148,6 +148,7 @@ def ekf_slam_step(
     observation_noise_std: list[float] = _EKF_OBSERVATION_STD,
     mahalanobis_gate: float = 2.0,
     new_landmark_variance: float = 1.0,
+    covariance_prediction: str = "textbook",
 ) -> EkfSlamState:
     """EKF SLAM with unknown data association, one time step.
 
@@ -170,10 +171,13 @@ def ekf_slam_step(
             observation is matched to the nearest existing landmark;
             otherwise it starts a new landmark.
         new_landmark_variance: Initial variance [m²] of a new landmark.
+        covariance_prediction: ``"textbook"`` (default) predicts the
+            covariance as ``G P Gᵀ + Q``; ``"upstream"`` uses PythonRobotics'
+            ``Gᵀ P G + Q`` and reproduces its numbers exactly.
     """
     xs, p, assoc = _ekf.ekf_slam_step(
         x, P, u, observations, dt, motion_noise_std, observation_noise_std,
-        mahalanobis_gate, new_landmark_variance)
+        mahalanobis_gate, new_landmark_variance, covariance_prediction)
     landmarks = xs[3:].reshape(-1, 2)
     return {"x": xs.tolist(), "P": p.tolist(), "pose": xs[:3].tolist(),
             "landmarks": landmarks.tolist(), "n_landmarks": len(landmarks),
