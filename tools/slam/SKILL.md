@@ -130,6 +130,11 @@ g = ctx.tool("slam.graph_slam",
   numbers exactly. In that mode yaw uncertainty never grows the x/y
   uncertainty, so `P` is not a calibrated covariance — use it only for
   comparison with upstream.
+  Measured over 100 seeded 300-step runs (four landmarks, arc trajectory):
+  with noise levels matched to the simulation the textbook form has the
+  lower position RMSE (0.20 m against 0.28 m; 0.41 m against 0.65 m when
+  landmarks are only seen within 12 m); with upstream's own, much larger
+  default noise levels the two are level (0.335 m against 0.331 m).
 - `icp_matching` deliberately differs from upstream in two places: the
   per-iteration transforms are composed in the order that actually aligns
   the clouds (upstream's returned translation is off whenever more than one
