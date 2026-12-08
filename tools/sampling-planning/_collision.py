@@ -132,3 +132,26 @@ def _along(path, seg, cum, i, s) -> list[float]:
     ratio = (s - (cum[i] - seg[i])) / seg[i] if seg[i] > 0 else 0.0
     a, b = path[i], path[i + 1]
     return [a[0] + (b[0] - a[0]) * ratio, a[1] + (b[1] - a[1]) * ratio]
+
+
+def polyline_free(xy, centres, radii, bounds=None) -> bool:
+    """True iff the polyline ``xy`` (k, 2) clears every inflated circle along
+    all of its segments and, when ``bounds`` is given, stays inside it."""
+    xy = np.asarray(xy, dtype=float).reshape(-1, 2)
+    if bounds is not None and len(xy) and (
+            xy[:, 0].min() < bounds[0] or xy[:, 1].min() < bounds[1]
+            or xy[:, 0].max() > bounds[2] or xy[:, 1].max() > bounds[3]):
+        return False
+    if len(centres) == 0 or len(xy) == 0:
+        return True
+    if len(xy) == 1:
+        return point_free(xy[0], centres, radii)
+    a = xy[:-1]
+    d = xy[1:] - a  # (k, 2)
+    l2 = np.sum(d * d, axis=1)
+    ap = centres[None, :, :] - a[:, None, :]  # (k, m, 2)
+    dot = np.einsum("kmj,kj->km", ap, d)
+    t = np.clip(dot / np.where(l2 > 0, l2, 1.0)[:, None], 0.0, 1.0)
+    closest = a[:, None, :] + t[:, :, None] * d[:, None, :]
+    dist2 = np.sum((centres[None, :, :] - closest) ** 2, axis=2)
+    return bool(np.all(dist2 > (radii**2)[None, :]))

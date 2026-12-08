@@ -4,6 +4,7 @@ Sources (https://github.com/AtsushiSakai/PythonRobotics, MIT,
 Copyright (c) 2016 - now Atsushi Sakai and other contributors):
 
 - ``PathPlanning/RRT/rrt.py``
+- ``PathPlanning/RRT/rrt_with_sobol_sampler.py`` (``rrt(sobol=True)``)
 - ``PathPlanning/RRTStar/rrt_star.py``
 - ``PathPlanning/InformedRRTStar/informed_rrt_star.py``
 
@@ -32,6 +33,7 @@ import math
 
 import numpy as np
 
+from . import _sobol
 from ._collision import segment_free, segments_free
 
 
@@ -128,12 +130,30 @@ def _insert(tree: _Tree, new, nearest: int, radius: float, centres, radii) -> in
     return idx
 
 
+def _sample_sobol(rng, points, bounds, goal, goal_sample_rate):
+    """Upstream ``RRTSobol.get_random_node``: random goal bias, but the
+    exploring samples are the successive points of the 2D Sobol sequence."""
+    if rng.integers(0, 101) > goal_sample_rate:
+        u, v = next(points)
+        return np.array([bounds[0] + u * (bounds[2] - bounds[0]),
+                         bounds[1] + v * (bounds[3] - bounds[1])])
+    return goal.copy()
+
+
 def rrt(start, goal, centres, radii, bounds, *, expand_dis, path_resolution,
-        goal_sample_rate, max_iter, rng):
-    """Plain RRT. Returns ``(path or None, iterations)``."""
+        goal_sample_rate, max_iter, rng, sobol=False):
+    """Plain RRT. Returns ``(path or None, iterations)``.
+
+    ``sobol=True`` is ``PathPlanning/RRT/rrt_with_sobol_sampler.py``: the
+    same loop with low-discrepancy samples (``_sobol.py``).
+    """
     tree = _Tree(start, max_iter + 1)
+    points = _sobol.sequence() if sobol else None
     for i in range(max_iter):
-        rnd = _sample(rng, bounds, goal, goal_sample_rate)
+        if sobol:
+            rnd = _sample_sobol(rng, points, bounds, goal, goal_sample_rate)
+        else:
+            rnd = _sample(rng, bounds, goal, goal_sample_rate)
         near = tree.nearest(rnd)
         new = _steer(tree.xy[near], rnd, expand_dis, path_resolution)
         if (new is not None and _in_bounds(new, bounds)
