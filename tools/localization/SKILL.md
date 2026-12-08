@@ -2,11 +2,14 @@
 name: localization
 description: Planar robot state-estimation filters ported from PythonRobotics —
   extended, unscented, cubature and ensemble Kalman filters, a particle filter
-  and a 2D histogram filter, each as one stateless predict/update step. State
-  is [x, y, yaw, v] driven by a unicycle model with control [v, yaw_rate];
-  observations are a GPS-like [x, y] fix or ranges to known landmarks. Use
-  when a mobile base must fuse odometry with position or landmark
-  measurements to track where it is.
+  and a 2D histogram filter, an EKF that also estimates an odometry speed
+  scale factor, and a GPS/IMU fusion EKF with accelerometer and gyro bias
+  states, each as one stateless predict/update step. State is [x, y, yaw, v]
+  driven by a unicycle model with control [v, yaw_rate] (or position,
+  velocity, yaw and biases driven by IMU samples); observations are a
+  GPS-like [x, y] fix or ranges to known landmarks. Use when a mobile base
+  must fuse odometry or an IMU with position or landmark measurements to
+  track where it is.
 license: MIT
 compatibility: requires gap>=0.1
 metadata: {category: estimation, tags: [estimation, localization, kalman-filter, particle-filter, cpu]}
@@ -21,6 +24,9 @@ gap:
     - localization.particle_filter_step: One particle-filter step from range observations of known landmarks.
     - localization.histogram_filter_init: Create a uniform 2D grid belief for localization.histogram_filter_step.
     - localization.histogram_filter_step: "One 2D histogram-filter step: shift/blur a grid belief, then apply landmark ranges."
+    - localization.ekf_velocity_correction_step: One EKF step that also estimates a speed scale factor, from odometry and a GPS-like [x, y] fix.
+    - localization.gps_imu_fusion_init: Build the initial state and covariance for localization.gps_imu_fusion_step.
+    - localization.gps_imu_fusion_step: "One GPS/IMU fusion EKF step: predict with a planar IMU sample, optionally correct with a GPS position."
 ---
 
 # localization
@@ -29,7 +35,8 @@ Localization filters from
 [PythonRobotics](https://github.com/AtsushiSakai/PythonRobotics)
 (`Localization/extended_kalman_filter`, `unscented_kalman_filter`,
 `cubature_kalman_filter`, `ensemble_kalman_filter`, `particle_filter`,
-`histogram_filter`), repackaged as stateless typed tools. Pure numpy/scipy —
+`histogram_filter`, `extended_kalman_filter/ekf_with_velocity_correction`,
+`gps_imu_fusion`), repackaged as stateless typed tools. Pure numpy/scipy —
 no GPU, no weights, no environment variables.
 
 ```bash
@@ -76,6 +83,30 @@ out = ctx.tool(
 `observations=[[range, bearing, lm_x, lm_y], ...]` (bearing relative to the
 robot heading) and returns `{"x", "P", "ensemble"}`.
 
+`localization.ekf_velocity_correction_step` is `ekf_step` with a fifth
+state, the factor `s` between the commanded and the true speed, and
+`gps_imu_fusion_step` replaces odometry by a body-frame IMU sample:
+
+```python
+out = ctx.tool(
+    "localization.ekf_velocity_correction_step",
+    x=[0.0, 0.0, 0.0, 0.0, 1.0],        # [x, y, yaw, v, s]; start s at 1
+    P=np.eye(5).tolist(), u=[1.0, 0.1], z=[0.09, 0.0], dt=0.1,
+)
+# {"x": [...5], "P": [[...5] x 5]}
+
+b = ctx.tool("localization.gps_imu_fusion_init", position=[0.0, 0.0],
+             velocity=[2.0, 2.0], yaw=0.785)             # estimate_bias=False: 5 states
+b = ctx.tool(
+    "localization.gps_imu_fusion_step",
+    x=b["x"], P=b["P"],                 # [x, y, vx, vy, yaw, bias_ax, bias_ay, bias_gyro]
+    imu=[0.02, -0.28, -0.1],            # body [ax, ay, yaw_rate], gravity removed
+    gps=None,                           # [x, y] on the samples where a fix arrived
+    dt=0.05,
+)
+# {"x": [...8], "P": [[...8] x 8]}
+```
+
 ## When to use
 
 - A wheeled base has odometry (`v`, `yaw_rate`) plus an absolute position
@@ -88,14 +119,22 @@ robot heading) and returns `{"x", "P", "ensemble"}`.
 - The start position is unknown but the heading is known (compass):
   `histogram_filter_init` + `histogram_filter_step` for global localization
   on a grid.
+- Odometry speed is off by an unknown constant factor (wheel radius, tyre
+  pressure, encoder gain) and position fixes are available:
+  `ekf_velocity_correction_step` estimates the factor along with the pose.
+- A planar IMU (two accelerometer axes and a yaw gyro) at a high rate plus
+  GPS position at a low rate, including GPS outages:
+  `gps_imu_fusion_init` + `gps_imu_fusion_step`; keep the bias states unless
+  the IMU is known to be bias-free.
 - `motion_model` alone for dead reckoning, or to simulate the model the
   filters assume.
 
 ## When NOT to use
 
 - The map/landmark positions are unknown — that is SLAM, not localization.
-- 3D or full 6-DoF pose estimation, IMU pre-integration, or anything that is
-  not a planar unicycle with state `[x, y, yaw, v]`: the models are fixed.
+- 3D or full 6-DoF pose estimation, IMU pre-integration, roll/pitch or
+  gravity compensation, or anything that is not one of the fixed planar
+  models here (unicycle `[x, y, yaw, v]`, or the planar IMU model).
 - Object or arm state estimation — use the perception or connector tools.
 
 ## Gotchas
@@ -136,3 +175,27 @@ robot heading) and returns `{"x", "P", "ensemble"}`.
   `(min_x + ix * resolution, min_y + iy * resolution)`. If the observations
   underflow the whole belief to zero it is reset to uniform and `reset` is
   `True`. A 60x60 belief is 3600 floats in every trace.
+- `ekf_velocity_correction_step` needs the 5-state `[x, y, yaw, v, s]` and a
+  5x5 `P`/`Q`; its default `R` is `diag([0.1, 0.1])**2` and `Q`
+  `diag([0.1, 0.1, deg2rad(1), 0.4, 0.1])**2`, not `ekf_step`'s. The scale
+  factor is only observable while the robot moves, and its estimate is noisy
+  (averaging it over a few seconds helps) because `Q` lets it random-walk by
+  0.1 per step; lower `Q[4][4]` for a constant factor.
+- `ekf_velocity_correction_step(jacobian="exact")` is the default and is
+  **not** upstream's Jacobian. Upstream differentiates a model that carries
+  the velocity state over, although the motion model overwrites it with
+  `u`; the scale estimate is then biased as soon as the fixes are noisy
+  (about 1.14 instead of 0.9 with 0.1 m fix noise). `jacobian="upstream"`
+  reproduces PythonRobotics. (`ekf_step` keeps upstream's Jacobian.)
+- `gps_imu_fusion_step` is a full-state EKF, not an error-state filter. The
+  state length selects the filter: 8 numbers with biases, 5 without. `imu`
+  is `[ax, ay, yaw_rate]` in the **body** frame with gravity already removed
+  and the sensor level; position and velocity are in the world frame; yaw is
+  wrapped to `[-pi, pi)` (unlike the unicycle filters).
+- `gps_imu_fusion_step`: the initial heading and velocity must be roughly
+  known (`gps_imu_fusion_init` defaults to 5 deg / 0.2 m/s 1-sigma); with a
+  wrong heading the filter diverges rather than recovers. `imu_noise_std` is
+  per sample, `bias_random_walk_std` per sqrt(second), `gps_noise_std` per
+  axis in metres. GPS and IMU are assumed time-aligned and co-located; the
+  fix applies at the end of the predicted `dt`. Biases become observable
+  only through GPS fixes while the vehicle turns or accelerates.

@@ -410,3 +410,163 @@ def test_invalid_arguments_raise(tool_registry):
     with pytest.raises(ValueError):  # warm start must span the horizon
         tool_registry.invoke("path-tracking.mpc_speed_steer", None, state=state,
                              path=line["path"], yaw=line["yaw"], prev_accel=[0.0])
+
+
+# --------------------------------------------------------------------------
+# C/GMRES nonlinear MPC
+# --------------------------------------------------------------------------
+
+CGMRES_TOOLS = ["path-tracking.cgmres_nmpc", "path-tracking.cgmres_simulate"]
+CGMRES_START = [-4.5, -2.5, math.radians(45.0), -1.0]
+#: Selects PythonRobotics' formulas; its demo clock runs 10x the simulated time.
+CGMRES_UPSTREAM = dict(steer_gradient="upstream", gmres_update="upstream")
+# cgmres_nmpc.py main() (1499 control steps of 0.01 s from CGMRES_START to the
+# origin). First row of the controller's horizon [u_1, u_2, dummy_u_1,
+# dummy_u_2, raw_1, raw_2] and last u_1 / u_2 after the first calc_input():
+UPSTREAM_CGMRES_STEP1_ROW0 = [1.3551780043373898, 0.6940682847658024, 0.12528952392244985,
+                              0.5937226709004833, 0.005925106706952968, 0.005161197033189839]
+UPSTREAM_CGMRES_STEP1_LAST_U = [0.8095532317301357, 0.6652682978418777]
+UPSTREAM_CGMRES_STEP1_F = 1.7468521435595032
+# ... and after the second:
+UPSTREAM_CGMRES_STEP2_ROW0 = [1.3116699446750537, 0.6449896454316799, -2.9620403410571647,
+                              0.4536490619071978, 0.19519967930257603, 0.007649163442704479]
+UPSTREAM_CGMRES_STEP2_F = 13.486917967231498  # also the largest norm(F) of the run
+# Plant state after 300, 1000 and all 1499 steps, and the inputs applied last.
+UPSTREAM_CGMRES_STATE_300 = [-3.3505512978408674, -1.8421918550409886, 0.5414881786853192,
+                             1.402275246026481]
+UPSTREAM_CGMRES_U_300 = [0.033592494824631086, 0.009796178881752274]
+UPSTREAM_CGMRES_STATE_1000 = [0.10245591218790108, -0.04095646757454488, 0.08192228653842303,
+                              -0.005096752365748694]
+UPSTREAM_CGMRES_FINAL = [0.010464493492673688, -0.048390062222715, 0.07951470994818546,
+                         -0.00785917777526731]
+UPSTREAM_CGMRES_FINAL_U = [0.0049733837382743415, 0.0024300766660715557]
+
+
+@pytest.mark.parametrize("name", CGMRES_TOOLS)
+def test_cgmres_registered_with_schema(tool_registry, name):
+    desc = tool_registry.get(name)
+    assert desc.summary
+    assert {"reference", "dt", "horizon", "steer_gradient", "gmres_update"} <= set(
+        desc.schema.inputs)
+    assert {"ok", "reason"} <= set(desc.schema.outputs)
+
+
+def test_cgmres_first_steps_match_upstream(tool_registry):
+    step = "path-tracking.cgmres_nmpc"
+    one = tool_registry.invoke(step, None, state=CGMRES_START, time=0.1, **CGMRES_UPSTREAM)
+    assert one["ok"] and one["reason"] == "ok"
+    assert one["solution"][0] == pytest.approx(UPSTREAM_CGMRES_STEP1_ROW0, rel=1e-9)
+    assert one["solution"][-1][:2] == pytest.approx(UPSTREAM_CGMRES_STEP1_LAST_U, rel=1e-9)
+    assert [one["accel"], one["steer"]] == one["solution"][0][:2]
+    assert one["f_norm"] == pytest.approx(UPSTREAM_CGMRES_STEP1_F, rel=1e-9)
+    assert one["horizon_dt"] == pytest.approx(3.0 * (1 - math.exp(-0.05)) / 10)
+    assert len(one["predicted"]) == 11 and one["predicted"][0] == CGMRES_START
+    # The plant step of upstream's TwoWheeledSystem, then the second update.
+    x, y, yaw, v = CGMRES_START
+    state = [x + 0.01 * math.cos(yaw) * v, y + 0.01 * math.sin(yaw) * v,
+             yaw + 0.01 * v / 0.25 * math.sin(one["steer"]), v + 0.01 * one["accel"]]
+    two = tool_registry.invoke(step, None, state=state, time=0.2, solution=one["solution"],
+                               **CGMRES_UPSTREAM)
+    assert two["solution"][0] == pytest.approx(UPSTREAM_CGMRES_STEP2_ROW0, rel=1e-8)
+    assert two["f_norm"] == pytest.approx(UPSTREAM_CGMRES_STEP2_F, rel=1e-8)
+
+
+def test_cgmres_demo_matches_upstream(tool_registry):
+    out = tool_registry.invoke("path-tracking.cgmres_simulate", None, steps=1499, time_scale=10.0,
+                               record_every=100, **CGMRES_UPSTREAM)
+    assert out["ok"] and out["steps"] == 1499
+    assert len(out["trajectory"]) == 16 == len(out["time"]) == len(out["commands"]) + 1
+    assert out["time"][3] == pytest.approx(3.0) and out["time"][-1] == pytest.approx(14.99)
+    assert out["trajectory"][0] == pytest.approx(CGMRES_START)
+    assert out["trajectory"][3] == pytest.approx(UPSTREAM_CGMRES_STATE_300, abs=1e-9)
+    assert out["trajectory"][10] == pytest.approx(UPSTREAM_CGMRES_STATE_1000, abs=1e-4)
+    assert out["final_state"] == out["trajectory"][-1]
+    assert out["final_state"] == pytest.approx(UPSTREAM_CGMRES_FINAL, abs=1e-4)
+    assert out["final_solution"][0][:2] == pytest.approx(UPSTREAM_CGMRES_FINAL_U, abs=5e-4)
+    assert out["max_f_norm"] == pytest.approx(UPSTREAM_CGMRES_STEP2_F, rel=1e-8)
+    assert out["reached"] and out["position_error"] < 0.06
+
+
+def test_cgmres_default_reaches_the_reference(tool_registry):
+    out = tool_registry.invoke("path-tracking.cgmres_simulate", None, steps=1200,
+                               record_every=1)
+    assert out["ok"] and out["reached"] and out["reason"] == "ok"
+    traj = np.asarray(out["trajectory"])
+    assert out["position_error"] < 0.08 and abs(out["final_state"][3]) < 0.05
+    assert abs(out["final_state"][2]) < 0.1
+    # It starts rolling backwards, turns round and closes in monotonically at the end.
+    dist = np.hypot(traj[:, 0], traj[:, 1])
+    assert dist[0] == pytest.approx(math.hypot(4.5, 2.5)) and dist.max() < dist[0] + 0.6
+    assert np.all(np.diff(dist[900:]) < 1e-6)
+    # The trajectory is the model integrated with the returned commands.
+    k = 400
+    x, y, yaw, v = traj[k]
+    accel, steer = out["commands"][k]
+    assert traj[k + 1] == pytest.approx([x + 0.01 * v * math.cos(yaw), y + 0.01 * v * math.sin(yaw),
+                                         yaw + 0.01 * v / 0.25 * math.sin(steer),
+                                         v + 0.01 * accel])
+    # With the corrected solver the optimality residual is driven to ~0 and the
+    # converged inputs respect their limits (upstream's stalls at 0.07).
+    assert out["f_norm"][-1] < 5e-3 < 0.07
+    late = np.abs(np.asarray(out["commands"])[300:])
+    assert late[:, 0].max() <= 1.0 + 1e-2 and late[:, 1].max() <= math.pi / 4 + 1e-2
+
+
+def test_cgmres_step_tool_reproduces_simulate_and_tracks_a_reference(tool_registry):
+    reference = [1.0, 0.5, 0.3, 0.0]
+    sim = tool_registry.invoke("path-tracking.cgmres_simulate", None,
+                               initial_state=[-3.0, -1.0, 0.0, 0.0], reference=reference,
+                               steps=1000, record_every=200)
+    assert sim["reached"] and sim["position_error"] < 0.1
+    assert sim["final_state"][2] == pytest.approx(reference[2], abs=0.1)
+    # Threading the solution through the step tool is the same closed loop.
+    state, solution = [-3.0, -1.0, 0.0, 0.0], None
+    for k in range(1, 201):
+        out = tool_registry.invoke("path-tracking.cgmres_nmpc", None, state=state,
+                                   time=k * 0.01, solution=solution, reference=reference)
+        assert out["ok"]
+        solution = out["solution"]
+        x, y, yaw, v = state
+        state = [x + 0.01 * math.cos(yaw) * v, y + 0.01 * math.sin(yaw) * v,
+                 yaw + 0.01 * v / 0.25 * math.sin(out["steer"]), v + 0.01 * out["accel"]]
+    assert state == pytest.approx(sim["trajectory"][1], abs=1e-9)
+    assert out["converged"] and 1 <= out["iterations"] <= 60
+    # The horizon is still growing (2 s in) and already predicts progress to the reference.
+    assert out["horizon_dt"] == pytest.approx(0.3 * (1 - math.exp(-1.0)))
+    assert math.dist(out["predicted"][-1][:2], reference[:2]) < \
+        0.6 * math.dist(state[:2], reference[:2])
+
+
+def test_cgmres_clean_exits(tool_registry):
+    # Too short a run: a result, not an exception.
+    short = tool_registry.invoke("path-tracking.cgmres_simulate", None, steps=50)
+    assert short["ok"] and not short["reached"] and "not reached" in short["reason"]
+    assert short["steps"] == 50 and len(short["trajectory"]) == 6
+    # The continuation method has no globalisation; from this start it blows up.
+    lost = tool_registry.invoke("path-tracking.cgmres_simulate", None,
+                                initial_state=[5.0, -5.0, 3.0, 0.5], steps=400)
+    assert not lost["ok"] and not lost["reached"] and "diverged" in lost["reason"]
+    assert 0 < lost["steps"] < 400 and np.all(np.isfinite(lost["final_state"]))
+    assert np.all(np.abs(lost["final_solution"]) <= 1e3)
+    # The step tool reports the same thing and hands the old solution back.
+    wild = [[900.0, 900.0, 1.0, 1.0, 50.0, 50.0]] * 10
+    out = tool_registry.invoke("path-tracking.cgmres_nmpc", None, state=CGMRES_START, time=5.0,
+                               solution=wild)
+    assert not out["ok"] and out["accel"] == out["steer"] == 0.0
+    assert out["solution"] == wild and "diverged" in out["reason"] and out["predicted"] == []
+
+
+def test_cgmres_invalid_arguments_raise(tool_registry):
+    step, sim = "path-tracking.cgmres_nmpc", "path-tracking.cgmres_simulate"
+    ok = dict(state=CGMRES_START, time=0.1)
+    for bad in (dict(state=[0.0, 0.0, 0.0]), dict(time=-1.0), dict(reference=[0.0, 0.0]),
+                dict(solution=[[1.0] * 6] * 9), dict(solution=[[1.0] * 5] * 10),
+                dict(horizon=0), dict(dt=0.0), dict(wheelbase=0.0), dict(max_accel=-1.0),
+                dict(steer_gradient="tan"), dict(gmres_update="pinv"), dict(max_iterations=0),
+                dict(dummy_weights=[0.01])):
+        with pytest.raises(ValueError):
+            tool_registry.invoke(step, None, **{**ok, **bad})
+    for bad in (dict(steps=0), dict(record_every=0), dict(time_scale=0.0),
+                dict(initial_state=[0.0] * 5), dict(gmres_update="pinv")):
+        with pytest.raises(ValueError):
+            tool_registry.invoke(sim, None, **bad)

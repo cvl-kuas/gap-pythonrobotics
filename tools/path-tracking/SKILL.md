@@ -2,11 +2,12 @@
 name: path-tracking
 description: Path-following controllers for a kinematic bicycle or unicycle,
   ported from PythonRobotics — pure pursuit, Stanley, rear-wheel feedback, LQR
-  steering, LQR speed+steering, linearised MPC, a move-to-pose regulator and
-  a Dynamic Window Approach local planner. Each tool is one stateless control
-  step (state + reference path + controller memory in, steer/accel or v/omega
-  + new memory out), plus a closed-loop rollout for checking a controller on
-  a path. Use when a wheeled robot must follow a 2D path or reach a pose.
+  steering, LQR speed+steering, linearised MPC, C/GMRES nonlinear MPC to a
+  reference state, a move-to-pose regulator and a Dynamic Window Approach
+  local planner. Each tool is one stateless control step (state + reference
+  + controller memory in, steer/accel or v/omega + new memory out), plus
+  closed-loop rollouts for checking a controller. Use when a wheeled robot
+  must follow a 2D path or reach a pose.
 license: MIT
 compatibility: requires gap>=0.1
 metadata: {category: control, tags: [control, navigation, path-tracking, mpc, cpu]}
@@ -22,6 +23,8 @@ gap:
     - path-tracking.dynamic_window: Dynamic Window Approach step choosing (v, omega) toward a goal past obstacle points.
     - path-tracking.mpc_speed_steer: Linearised MPC step (cvxpy QP) for speed and steering along a path.
     - path-tracking.simulate: Closed-loop bicycle rollout of a steering controller along a path, with tracking errors.
+    - path-tracking.cgmres_nmpc: C/GMRES nonlinear MPC step driving a two-wheeled vehicle to a reference state.
+    - path-tracking.cgmres_simulate: Closed-loop rollout of the C/GMRES nonlinear MPC on the two-wheeled model.
 ---
 
 # path-tracking
@@ -31,7 +34,7 @@ Tracking controllers from
 (`PathTracking/pure_pursuit`, `stanley_control`,
 `rear_wheel_feedback_control`, `lqr_steer_control`,
 `lqr_speed_steer_control`, `move_to_pose`,
-`model_predictive_speed_and_steer_control` and
+`model_predictive_speed_and_steer_control`, `cgmres_nmpc` and
 `PathPlanning/DynamicWindowApproach`), repackaged as stateless typed tools.
 numpy only, except `mpc_speed_steer`, which needs cvxpy. No GPU, no weights,
 no environment variables.
@@ -66,6 +69,7 @@ while not done:
 | `lqr_steer`, `lqr_speed_steer` | `path`, `yaw`, `curvature` | `cross_track_error` → `prev_cross_track_error`, `heading_error` → `prev_heading_error` |
 | `mpc_speed_steer` | `path`, `yaw` | `target_index` → `last_target_index`, `accel_sequence` → `prev_accel`, `steer_sequence` → `prev_steer` |
 | `move_to_pose`, `dynamic_window` | goal (+ obstacle points) | none (feed the measured state back) |
+| `cgmres_nmpc` | `reference` state, `time` | `solution` → `solution` (`None` on the first call) |
 
 `simulate` runs one of the five steering controllers in closed loop on the
 bicycle model and reports the trajectory and its cross-track error:
@@ -75,6 +79,30 @@ out = ctx.tool("path-tracking.simulate", controller="pure_pursuit", path=path,
                initial_state=[0.0, -3.0, 0.0, 0.0], target_speed=10 / 3.6)
 # {"trajectory": [[x, y, yaw, v], ...], "time": [...], "reached_goal": True,
 #  "max_cross_track_error": 3.0, "rms_cross_track_error": 0.85, "reason": "ok"}
+```
+
+`cgmres_nmpc` has no path: it drives the model
+`yaw' = v / wheelbase * sin(steer)`, `v' = accel` to a reference state
+`[x, y, yaw, v]` (default: the origin, at rest) with a nonlinear MPC whose
+whole memory is the `solution` matrix:
+
+```python
+solution, t = None, 0.0
+while not done:
+    t += 0.01
+    out = ctx.tool("path-tracking.cgmres_nmpc", state=[x, y, yaw, v], time=t,
+                   solution=solution, reference=[0.0, 0.0, 0.0, 0.0], dt=0.01)
+    # {"ok": True, "accel": 1.0, "steer": 1.14, "solution": [[...6] x 10],
+    #  "f_norm": 2.36, "iterations": 13, "converged": True, "horizon_dt": 0.0015,
+    #  "predicted": [[x, y, yaw, v] x 11], "reason": "ok"}
+    if not out["ok"]:
+        break                                   # diverged: stop, restart with solution=None
+    solution = out["solution"]
+    apply(out["accel"], out["steer"])
+
+out = ctx.tool("path-tracking.cgmres_simulate", initial_state=[-4.5, -2.5, 0.785, -1.0])
+# {"ok", "reached", "steps", "final_state", "final_solution", "trajectory",
+#  "time", "commands", "f_norm", "max_f_norm", "position_error", "reason"}
 ```
 
 ## When to use
@@ -89,6 +117,9 @@ out = ctx.tool("path-tracking.simulate", controller="pure_pursuit", path=path,
 - `move_to_pose` to park a unicycle at a pose with a given final heading;
   `dynamic_window` for reactive goal seeking among obstacle points (lidar
   hits) without a global path.
+- `cgmres_nmpc` to regulate a small car to a state (position, heading and
+  speed together) at a 100 Hz rate without a QP solver: one update is a few
+  dozen model rollouts. Check the start with `cgmres_simulate` first.
 - `simulate` to compare controllers or validate gains on a path before
   commanding hardware.
 
@@ -99,6 +130,9 @@ out = ctx.tool("path-tracking.simulate", controller="pure_pursuit", path=path,
 - Manipulator trajectory tracking or anything not planar.
 - High-speed driving where tyre slip matters: every law here assumes the
   kinematic (no-slip) bicycle or unicycle.
+- `cgmres_nmpc` for following a path, around obstacles, or from an arbitrary
+  far-away start: it only knows a terminal state and can diverge (see
+  Gotchas). Use `mpc_speed_steer` or `move_to_pose` there.
 - `dynamic_window` as a global planner: it is greedy and gets trapped in
   concave obstacles.
 
@@ -147,3 +181,36 @@ out = ctx.tool("path-tracking.simulate", controller="pure_pursuit", path=path,
   path (segment projection) instead of a continuous spline and uses the
   true signed lateral error where upstream feeds the squared distance, so
   it matches upstream only approximately; pure pursuit has no reverse mode.
+- `cgmres_nmpc` **must be called every `dt`** (default 0.01 s) with the
+  `solution` of the previous call; it advances that solution by `dt`, it does
+  not re-optimise from scratch. `time` is the time since the first call and
+  only sets the horizon, which grows from zero: the first commands come from
+  the initial guess (`accel` and `steer` about 1), not from an optimum.
+- `cgmres_nmpc` is a continuation method without any globalisation. From
+  some starts (for example `[5, -5, 3, 0.5]` to the origin) the solution
+  blows up; that is reported as `ok: False` with a zero command and the
+  previous solution (the rollout stops with `ok: False`) once a value leaves
+  `±1e3` — commands shortly before that are already unusable, so watch
+  `f_norm`: it should decay (in the demo about 0.15 after 1 s, below 0.01
+  after 9 s); a growing `f_norm` means trouble. It also settles
+  a few centimetres and degrees off the reference (the input cost against a
+  terminal-only state cost), and has no state cost along the horizon.
+- `cgmres_nmpc` limits (`max_accel`, `max_steer`) are equality constraints
+  with dummy inputs that hold only once `f_norm` is small; in the first
+  steps `steer` overshoots `max_steer` (1.14 rad in the demo). Clip the
+  command yourself if the actuator needs it. `steer` is the model's input in
+  `yaw' = v / wheelbase * sin(steer)`, not a bicycle `tan` steering angle.
+- `cgmres_nmpc` corrects two upstream bugs by default: `cos(steer)**2`
+  where the derivative of `sin(steer)` is `cos(steer)`
+  (`steer_gradient="upstream"`), and a GMRES update that uses one Krylov
+  column too few and the previous iteration's coefficients, which leaves the
+  optimality residual at about 0.07 instead of driving it to zero
+  (`gmres_update="upstream"`). With both set to `"upstream"` and
+  `cgmres_simulate(time_scale=10)` (upstream's demo runs the controller clock
+  ten times faster than its 0.01 s plant step) the port reproduces
+  PythonRobotics; the corrected solver is tuned for `time_scale=1` and
+  diverges on the demo at `time_scale=10`.
+- `cgmres_simulate` always runs `steps` steps (no early stop, as upstream)
+  and keeps every `record_every`-th row; `reached` only judges the final
+  state. The terminal yaw error is not wrapped: give `reference` yaw on the
+  same turn as the state's.

@@ -2,8 +2,9 @@
 
 Thin typed ``@tool`` wrappers; the unicycle model lives in ``_model.py``, the
 Gaussian filters in ``_kalman.py``, the sample-based filters in
-``_sampling.py`` and the grid filter in ``_histogram.py``. Every tool is one
-stateless filter step: the belief goes in and the new belief comes out.
+``_sampling.py``, the grid filter in ``_histogram.py``, the scale-factor EKF
+in ``_scale_factor.py`` and the GPS/IMU EKF in ``_gps_imu.py``. Every tool is
+one stateless filter step: the belief goes in and the new belief comes out.
 Pure numpy/scipy, CPU only.
 """
 
@@ -15,7 +16,7 @@ from typing import TypedDict
 import numpy as np
 from gap_core.tools import tool
 
-from . import _histogram, _kalman, _sampling
+from . import _gps_imu, _histogram, _kalman, _sampling, _scale_factor
 from ._model import NU, NX, as_matrix, as_rows, as_vector, check_dt, motion_model
 
 _TAGS = ("estimation", "localization", "cpu")
@@ -30,6 +31,16 @@ class State(TypedDict):
 class GaussianBelief(TypedDict):
     x: list[float]  # state estimate [x, y, yaw, v] (m, m, rad, m/s)
     P: list[list[float]]  # 4x4 state covariance, same order as x
+
+
+class ScaleFactorBelief(TypedDict):
+    x: list[float]  # state estimate [x, y, yaw, v, s] (m, m, rad, m/s, speed scale factor)
+    P: list[list[float]]  # 5x5 state covariance, same order as x
+
+
+class InertialBelief(TypedDict):
+    x: list[float]  # [x, y, vx, vy, yaw, accel_bias_x, accel_bias_y, gyro_bias], or the first 5 without bias estimation
+    P: list[list[float]]  # 8x8 (or 5x5) state covariance, same order as x
 
 
 class EnsembleBelief(TypedDict):
@@ -369,3 +380,133 @@ def histogram_filter_step(
     x_est, x_mean, p_max = _histogram.estimate(data, b, res)
     return {"belief": data.tolist(), "residual": [float(res_xy[0]), float(res_xy[1])],
             "x_est": x_est, "x_mean": x_mean, "p_max": p_max, "reset": reset}
+
+
+@tool(name="localization.ekf_velocity_correction_step",
+      summary="One EKF step that also estimates a speed scale factor, from odometry and a GPS-like [x, y] fix.",
+      tags=_TAGS)
+def ekf_velocity_correction_step(
+    x: list[float],
+    P: list[list[float]],
+    u: list[float],
+    z: list[float] | None = None,
+    dt: float = 0.1,
+    Q: list[list[float]] | None = None,
+    R: list[list[float]] | None = None,
+    jacobian: str = "exact",
+) -> ScaleFactorBelief:
+    """EKF with a velocity scale-factor state: the robot moves at ``s * v``.
+
+    Args:
+        x: Previous estimate ``[x, y, yaw, v, s]`` [m, m, rad, m/s, -]; ``s``
+            is the factor between the commanded and the true speed (start it
+            at 1.0).
+        P: Previous 5x5 covariance of ``x``.
+        u: Control ``[v, yaw_rate]`` [m/s, rad/s] applied over ``dt``.
+        z: Position observation ``[x, y]`` [m]; ``None`` skips the correction
+            and returns the prediction.
+        dt: Time step [s].
+        Q: 5x5 process noise covariance added per step; default
+            ``diag([0.1, 0.1, deg2rad(1), 0.4, 0.1])**2``.
+        R: 2x2 observation noise covariance [m^2]; default
+            ``diag([0.1, 0.1])**2``.
+        jacobian: ``"exact"`` (default) linearises the motion model as it is
+            (the velocity state is overwritten by ``u``); ``"upstream"``
+            reproduces PythonRobotics, whose Jacobian treats the velocity
+            state as carried over and biases the scale estimate when the
+            fixes are noisy.
+    """
+    n = _scale_factor.NX
+    if jacobian not in _scale_factor.JACOBIANS:
+        raise ValueError(f"jacobian must be one of {', '.join(_scale_factor.JACOBIANS)}")
+    xa, Pa = _scale_factor.ekf_step(
+        as_vector(x, n, "x"), as_matrix(P, n, "P"), as_vector(u, NU, "u"),
+        None if z is None else as_vector(z, 2, "z"), check_dt(dt),
+        _noise(Q, _scale_factor.DEFAULT_Q, n, "Q"), _noise(R, _scale_factor.DEFAULT_R, 2, "R"),
+        jacobian)
+    return _gaussian(xa, Pa)
+
+
+@tool(name="localization.gps_imu_fusion_init",
+      summary="Build the initial state and covariance for localization.gps_imu_fusion_step.",
+      tags=_TAGS)
+def gps_imu_fusion_init(
+    position: list[float] = (0.0, 0.0),
+    velocity: list[float] = (0.0, 0.0),
+    yaw: float = 0.0,
+    estimate_bias: bool = True,
+    initial_std: list[float] = _gps_imu.DEFAULT_INITIAL_STD,
+) -> InertialBelief:
+    """Initial belief of the GPS/IMU filter, with zero IMU biases.
+
+    Args:
+        position: Initial ``[x, y]`` [m] in the local world frame.
+        velocity: Initial world-frame ``[vx, vy]`` [m/s].
+        yaw: Initial heading [rad]; it must be roughly right (see
+            ``initial_std``), the filter cannot find it from scratch.
+        estimate_bias: ``True`` for the 8-state filter that estimates the
+            accelerometer and gyroscope biases, ``False`` for the 5-state
+            filter that assumes they are zero.
+        initial_std: 1-sigma of ``[x, y, vx, vy, yaw, accel_bias_x,
+            accel_bias_y, gyro_bias]`` [m, m, m/s, m/s, rad, m/s^2, m/s^2,
+            rad/s]; default ``[1, 1, 0.2, 0.2, deg2rad(5), 0.1, 0.1,
+            deg2rad(1)]``. The bias entries are ignored without
+            ``estimate_bias``.
+    """
+    n = 8 if estimate_bias else 5
+    if not math.isfinite(yaw):
+        raise ValueError("yaw must be finite")
+    state = np.zeros(n)
+    state[0:2] = as_vector(position, 2, "position")
+    state[2:4] = as_vector(velocity, 2, "velocity")
+    state[4] = yaw if -math.pi <= yaw < math.pi else _gps_imu.wrap_angle(float(yaw))
+    std = _stds(initial_std, 8, "initial_std")[:n]
+    return _gaussian(state, np.diag(std) ** 2)
+
+
+@tool(name="localization.gps_imu_fusion_step",
+      summary="One GPS/IMU fusion EKF step: predict with a planar IMU sample, optionally correct with a GPS position.",
+      tags=_TAGS)
+def gps_imu_fusion_step(
+    x: list[float],
+    P: list[list[float]],
+    imu: list[float],
+    gps: list[float] | None = None,
+    dt: float = 0.05,
+    imu_noise_std: list[float] = _gps_imu.DEFAULT_IMU_STD,
+    gps_noise_std: float = _gps_imu.DEFAULT_GPS_STD,
+    bias_random_walk_std: list[float] = _gps_imu.DEFAULT_BIAS_RW_STD,
+) -> InertialBelief:
+    """Planar inertial navigation EKF with optional accelerometer/gyro bias states.
+
+    Call it once per IMU sample; pass ``gps`` on the samples where a fix
+    arrived (upstream: IMU at 20 Hz, GPS at 1 Hz).
+
+    Args:
+        x: Previous estimate ``[x, y, vx, vy, yaw, accel_bias_x,
+            accel_bias_y, gyro_bias]`` [m, m, m/s, m/s, rad, m/s^2, m/s^2,
+            rad/s] (world-frame position/velocity, body-frame biases), or
+            only the first 5 for the filter without bias estimation. From
+            ``localization.gps_imu_fusion_init`` or the previous step.
+        P: Previous 8x8 (or 5x5) covariance of ``x``.
+        imu: IMU sample ``[ax, ay, yaw_rate]`` [m/s^2, m/s^2, rad/s] in the
+            body frame (x forward, y left), gravity removed, taken over the
+            ``dt`` being predicted.
+        gps: Position fix ``[x, y]`` [m] in the world frame, valid at the end
+            of the step; ``None`` returns the prediction (dead reckoning).
+        dt: IMU sample period [s].
+        imu_noise_std: 1-sigma noise of each IMU sample ``[ax, ay,
+            yaw_rate]`` [m/s^2, m/s^2, rad/s].
+        gps_noise_std: 1-sigma GPS noise per axis [m].
+        bias_random_walk_std: Bias random walk ``[accel_x, accel_y, gyro]``
+            per sqrt(second); unused by the 5-state filter.
+    """
+    n = np.asarray(x, dtype=float).size
+    if n not in (5, 8):
+        raise ValueError("x must have 8 numbers (with IMU biases) or 5 (without)")
+    xa, Pa = _gps_imu.step(
+        as_vector(x, n, "x"), as_matrix(P, n, "P"), as_vector(imu, 3, "imu"),
+        None if gps is None else as_vector(gps, 2, "gps"), check_dt(dt),
+        _stds(imu_noise_std, 3, "imu_noise_std"), _positive(gps_noise_std, "gps_noise_std"),
+        _stds(bias_random_walk_std, 3, "bias_random_walk_std"))
+    return _gaussian(xa, Pa)
