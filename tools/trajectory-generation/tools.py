@@ -95,6 +95,8 @@ def frenet_optimal(
     k_s: float = 1.0,
     k_lat: float = 1.0,
     k_lon: float = 1.0,
+    sampling: str = "closed",
+    collision_check: str = "segment",
 ) -> FrenetTrajectory:
     """Sample quintic/quartic Frenet trajectories and return the cheapest feasible one.
 
@@ -114,7 +116,8 @@ def frenet_optimal(
         d_dd: Current d2d/ds2 [1/m].
         obstacles: ``[[x, y], ...]`` obstacle points [m].
         target_speed: Speed to keep (``velocity_keeping``) [m/s].
-        robot_radius: A point within this distance of an obstacle collides [m].
+        robot_radius: The path collides where it comes within this distance
+            of an obstacle [m] (see ``collision_check``).
         lateral_mode: ``"high_speed"`` (d as a quintic of time) or
             ``"low_speed"`` (d as a quintic of arc length).
         longitudinal_mode: ``"velocity_keeping"`` or
@@ -123,18 +126,19 @@ def frenet_optimal(
         max_accel: Acceleration limit [m/s^2].
         max_curvature: Curvature limit [1/m].
         max_road_width: Lateral offsets are sampled in
-            ``[-max_road_width, max_road_width)`` [m].
+            ``[-max_road_width, max_road_width]`` [m] (see ``sampling``).
         d_road_w: Lateral sampling step [m].
         dt: Time step of the trajectory [s]; also the horizon sampling step.
-        max_t: Horizons are sampled in ``[min_t, max_t)`` [s].
+        max_t: Horizons are sampled in ``[min_t, max_t]`` [s] (see
+            ``sampling``).
         min_t: Shortest prediction horizon [s].
         d_t_s: Target-speed sampling step [m/s].
-        n_s_sample: Target speeds are sampled ``n_s_sample`` steps around
-            ``target_speed`` (upper end excluded).
+        n_s_sample: Target speeds are sampled ``n_s_sample`` steps below
+            and above ``target_speed`` (see ``sampling``).
         stop_s: Arc length to stop at (``merging_and_stopping``) [m].
         d_s: Stop-point sampling step [m].
-        n_stop_s_sample: Stop points are sampled this many steps around
-            ``stop_s`` (upper end excluded).
+        n_stop_s_sample: Stop points are sampled this many steps before
+            and beyond ``stop_s`` (see ``sampling``).
         k_j: Cost weight on squared jerk.
         k_t: Cost weight on the horizon.
         k_s_dot: Cost weight on the final speed error (``velocity_keeping``).
@@ -143,6 +147,18 @@ def frenet_optimal(
             (``merging_and_stopping``).
         k_lat: Weight of the lateral cost.
         k_lon: Weight of the longitudinal cost.
+        sampling: ``"closed"`` (default) samples both ends of every range:
+            offsets ``k * d_road_w`` within ``[-max_road_width,
+            max_road_width]`` plus the two road edges, horizons ``min_t``,
+            ``min_t + dt``, ... plus ``max_t``, ``2 * n + 1`` target speeds
+            or stop points centred on the target, and trajectory times up to
+            and including the horizon. ``"upstream"`` reproduces
+            PythonRobotics' half-open ``numpy.arange`` grids, which leave
+            out the upper end of each range (see the SKILL.md gotcha).
+        collision_check: ``"segment"`` (default) rejects a candidate when a
+            straight chord between consecutive samples comes within
+            ``robot_radius`` of an obstacle; ``"upstream"`` tests the
+            samples only.
     """
     params = dict(
         target_speed=_finite(target_speed, "target_speed"), robot_radius=float(robot_radius),
@@ -153,7 +169,7 @@ def frenet_optimal(
         d_t_s=float(d_t_s), n_s_sample=int(n_s_sample), stop_s=_finite(stop_s, "stop_s"),
         d_s=float(d_s), n_stop_s_sample=int(n_stop_s_sample), k_j=float(k_j), k_t=float(k_t),
         k_s_dot=float(k_s_dot), k_d=float(k_d), k_s=float(k_s), k_lat=float(k_lat),
-        k_lon=float(k_lon))
+        k_lon=float(k_lon), sampling=sampling, collision_check=collision_check)
     return _frenet.plan(reference, [s, speed, accel, d, d_d, d_dd],
                         [] if obstacles is None else obstacles, params)
 

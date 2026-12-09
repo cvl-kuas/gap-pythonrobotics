@@ -8,11 +8,39 @@ Ported from PythonRobotics
 
 Copyright (c) 2016 - now Atsushi Sakai and other contributors (MIT).
 
-The maths, the sampling grids (upstream's half-open ``numpy.arange`` ranges,
-float quirks included), the check order and the tie-break (the *last*
-candidate of minimal cost wins) are upstream's, so one planning cycle
-reproduces upstream number for number. Deliberate deviations:
+The maths, the check order and the tie-break (the *last* candidate of minimal
+cost wins) are upstream's. With ``sampling="upstream"`` and
+``collision_check="upstream"`` the sampling grids (half-open ``numpy.arange``
+ranges, float quirks included) and the collision test are upstream's too, so
+one planning cycle reproduces upstream number for number. Deliberate
+deviations:
 
+- **Closed sampling ranges by default** (``sampling="closed"``). Upstream's
+  ``numpy.arange`` grids never contain their upper end: the left road edge
+  ``+max_road_width`` (``d`` is positive to the left), the horizon ``max_t``,
+  every target speed above ``target_speed`` and the farthest stop point are
+  not sampled, so the candidate set is lopsided, and each trajectory stops
+  one ``dt`` short of its own end condition (upstream's terminal costs read
+  that second-to-last state). The closed grids are built from integer
+  counts, not from ``arange`` with an epsilon:
+
+  - lateral offsets ``k * d_road_w`` for every integer ``k`` with
+    ``|k * d_road_w| <= max_road_width``, plus ``-/+max_road_width``
+    themselves when the width is not a multiple of the step (exactly
+    antisymmetric, always contains 0);
+  - target speeds ``target_speed + k * d_t_s`` and stop points
+    ``stop_s + k * d_s`` for ``k = -n .. n``;
+  - horizons ``min_t + k * dt`` up to ``max_t``, plus ``max_t`` itself when
+    the span is not a multiple of ``dt``;
+  - trajectory times ``k * dt`` up to and including the horizon (when the
+    horizon is a multiple of ``dt``), so the terminal costs are evaluated at
+    the end condition.
+- **Collisions are checked along the path by default**
+  (``collision_check="segment"``): a candidate collides when any straight
+  chord between consecutive samples comes within ``robot_radius`` of an
+  obstacle point. Upstream (``collision_check="upstream"``) tests the
+  samples only, so an obstacle between two samples (they are
+  ``speed * dt`` apart) is missed when ``robot_radius`` is small.
 - Module-level configuration became arguments; one call is one planning
   cycle and nothing is kept between calls.
 - All candidates of one horizon are evaluated as one numpy batch.
@@ -34,6 +62,60 @@ from ._curves import CubicSpline2D, as_points, poly_eval, quartic_coeffs, quinti
 
 LATERAL_MODES = ("high_speed", "low_speed")
 LONGITUDINAL_MODES = ("velocity_keeping", "merging_and_stopping")
+SAMPLINGS = ("closed", "upstream")
+COLLISION_CHECKS = ("segment", "upstream")
+
+#: Relative slack when deciding whether a span is a whole number of steps.
+_GRID_TOL = 1e-9
+
+
+def _whole_steps(span: float, step: float) -> tuple[int, bool]:
+    """``(n, exact)``: the steps that fit into ``span`` and whether they fill it.
+
+    A ratio within ``_GRID_TOL`` of an integer counts as that integer, so
+    ``1.0 / 0.2`` is five steps whichever way the division rounds.
+    """
+    ratio = span / step
+    nearest = round(ratio)
+    if abs(ratio - nearest) <= _GRID_TOL * max(1.0, abs(ratio)):
+        return int(nearest), True
+    return int(math.floor(ratio)), False
+
+
+def centred_range(centre: float, n: int, step: float) -> np.ndarray:
+    """``centre + k * step`` for ``k = -n .. n`` (``2 n + 1`` values, both ends)."""
+    return centre + step * np.arange(-n, n + 1, dtype=float)
+
+
+def lateral_range(half_width: float, step: float) -> np.ndarray:
+    """Closed, exactly antisymmetric offsets on ``[-half_width, half_width]``.
+
+    Multiples of ``step`` about 0; the two ends are always present (appended
+    when ``half_width`` is not a multiple of ``step``).
+    """
+    n, exact = _whole_steps(half_width, step)
+    values = step * np.arange(-n, n + 1, dtype=float)
+    if exact:
+        if n > 0:
+            values[0], values[-1] = -half_width, half_width
+        return values
+    return np.concatenate([[-half_width], values, [half_width]])
+
+
+def forward_range(start: float, stop: float, step: float) -> np.ndarray:
+    """Closed ``start + k * step`` on ``[start, stop]``; ``stop`` is always present."""
+    n, exact = _whole_steps(stop - start, step)
+    values = start + step * np.arange(n + 1, dtype=float)
+    if exact:
+        values[-1] = stop
+        return values
+    return np.append(values, stop)
+
+
+def time_samples(horizon: float, dt: float) -> np.ndarray:
+    """``k * dt`` on ``[0, horizon]`` (uniform; the horizon is included when on the grid)."""
+    n, _ = _whole_steps(horizon, dt)
+    return dt * np.arange(n + 1, dtype=float)
 
 
 def normalize_angle(angle):
@@ -100,18 +182,25 @@ def frenet_to_cartesian(rx, ry, rtheta, rkappa, rdkappa, s_d, s_dd, d, d_d, d_dd
 def _horizon(Ti, csp, state, obstacles, p):
     """All candidates of prediction horizon ``Ti`` → dict of ``(C, N)`` arrays."""
     s0, c_speed, c_accel, c_d, c_d_d, c_d_dd = state
-    t = np.arange(0.0, Ti, p["dt"])
+    closed = p["sampling"] == "closed"
+    t = time_samples(Ti, p["dt"]) if closed else np.arange(0.0, Ti, p["dt"])
 
     # longitudinal candidates → (n_lon, 6 or 5)
     if p["longitudinal_mode"] == "velocity_keeping":
         span = p["d_t_s"] * p["n_s_sample"]
-        targets = np.arange(p["target_speed"] - span, p["target_speed"] + span, p["d_t_s"])
+        if closed:
+            targets = centred_range(p["target_speed"], p["n_s_sample"], p["d_t_s"])
+        else:
+            targets = np.arange(p["target_speed"] - span, p["target_speed"] + span, p["d_t_s"])
         lon = quartic_coeffs(s0, c_speed, c_accel, targets, 0.0, Ti)
     else:
         if s0 >= p["stop_s"]:
             return None
         span = p["d_s"] * p["n_stop_s_sample"]
-        targets = np.arange(p["stop_s"] - span, p["stop_s"] + span, p["d_s"])
+        if closed:
+            targets = centred_range(p["stop_s"], p["n_stop_s_sample"], p["d_s"])
+        else:
+            targets = np.arange(p["stop_s"] - span, p["stop_s"] + span, p["d_s"])
         lon = quintic_coeffs(s0, c_speed, c_accel, targets, 0.0, 0.0, Ti)
     if len(targets) == 0:
         return None
@@ -120,7 +209,10 @@ def _horizon(Ti, csp, state, obstacles, p):
 
     # lateral offsets
     if p["longitudinal_mode"] == "velocity_keeping" or s0 < p["stop_s"] / 3:
-        offsets = np.arange(-p["max_road_width"], p["max_road_width"], p["d_road_w"])
+        if closed:
+            offsets = lateral_range(p["max_road_width"], p["d_road_w"])
+        else:
+            offsets = np.arange(-p["max_road_width"], p["max_road_width"], p["d_road_w"])
     else:
         offsets = np.array([0.0])
     if len(offsets) == 0:
@@ -170,8 +262,21 @@ def _horizon(Ti, csp, state, obstacles, p):
     accel_bad = np.any(valid & (np.abs(a) > p["max_accel"]), axis=-1)
     curv_bad = np.any(valid & ((np.abs(kappa) > p["max_curvature"]) | ~finite), axis=-1)
     if len(obstacles):
+        r2 = p["robot_radius"] ** 2
         dist2 = ((x[..., None] - obstacles[:, 0]) ** 2 + (y[..., None] - obstacles[:, 1]) ** 2)
-        hit = np.any(valid[..., None] & (dist2 <= p["robot_radius"] ** 2), axis=(-1, -2))
+        hit = np.any(valid[..., None] & (dist2 <= r2), axis=(-1, -2))
+        if p["collision_check"] == "segment" and n_t > 1:
+            # closest approach of every chord between consecutive samples
+            ax, ay = x[..., :-1], y[..., :-1]
+            ex, ey = x[..., 1:] - ax, y[..., 1:] - ay
+            both = valid[..., 1:]  # ``valid`` is a prefix, so the chord's start is valid too
+            with np.errstate(invalid="ignore", over="ignore"):
+                len2 = ex * ex + ey * ey
+                safe = np.where(len2 > 0.0, len2, 1.0)
+                for ox, oy in obstacles:
+                    u = np.clip(((ox - ax) * ex + (oy - ay) * ey) / safe, 0.0, 1.0)
+                    near2 = (ax + u * ex - ox) ** 2 + (ay + u * ey - oy) ** 2
+                    hit |= np.any(both & (near2 <= r2), axis=-1)
     else:
         hit = np.zeros(x.shape[:2], dtype=bool)
     status = np.select([speed_bad, accel_bad, curv_bad, hit], [1, 2, 3, 4], default=0)
@@ -200,12 +305,24 @@ def plan(waypoints, state, obstacles, params) -> dict:
         raise ValueError(f"lateral_mode must be one of {LATERAL_MODES}")
     if p["longitudinal_mode"] not in LONGITUDINAL_MODES:
         raise ValueError(f"longitudinal_mode must be one of {LONGITUDINAL_MODES}")
+    if p["sampling"] not in SAMPLINGS:
+        raise ValueError(f"sampling must be one of {SAMPLINGS}")
+    if p["collision_check"] not in COLLISION_CHECKS:
+        raise ValueError(f"collision_check must be one of {COLLISION_CHECKS}")
+    closed = p["sampling"] == "closed"
     for name in ("dt", "d_road_w", "d_t_s", "d_s", "max_speed", "max_accel", "max_curvature",
                  "min_t"):
         if not p[name] > 0.0:
             raise ValueError(f"{name} must be positive")
-    if not p["max_t"] > p["min_t"]:
-        raise ValueError("max_t must be greater than min_t")
+    for name in ("dt", "d_road_w", "d_t_s", "d_s", "min_t", "max_t", "max_road_width",
+                 "robot_radius"):
+        if not math.isfinite(p[name]):
+            raise ValueError(f"{name} must be finite")
+    if closed:
+        if p["max_t"] < p["min_t"]:
+            raise ValueError("max_t must not be smaller than min_t")
+    elif not p["max_t"] > p["min_t"]:
+        raise ValueError('max_t must be greater than min_t with sampling="upstream"')
     if p["robot_radius"] < 0.0 or p["max_road_width"] < 0.0:
         raise ValueError("robot_radius and max_road_width must be non-negative")
     if p["n_s_sample"] < 1 or p["n_stop_s_sample"] < 1:
@@ -218,7 +335,11 @@ def plan(waypoints, state, obstacles, params) -> dict:
 
     counts = np.zeros(5, dtype=int)
     best = None  # (cost, horizon dict, row)
-    for Ti in np.arange(p["min_t"], p["max_t"], p["dt"]):
+    if closed:
+        horizons = forward_range(p["min_t"], p["max_t"], p["dt"])
+    else:
+        horizons = np.arange(p["min_t"], p["max_t"], p["dt"])
+    for Ti in horizons:
         h = _horizon(float(Ti), csp, state, obstacles, p)
         if h is None or len(h["cost"]) == 0:
             continue

@@ -101,6 +101,11 @@ UPSTREAM_MODE_STOP = {("low_speed", "velocity_keeping"): 17,
                       ("high_speed", "merging_and_stopping"): 25}
 
 
+#: Arguments that make frenet_optimal reproduce upstream number for number.
+UP = dict(sampling="upstream", collision_check="upstream")
+FRENET_VARIANTS = [{}, UP]  # the defaults, and upstream's sampling and collision test
+
+
 def _next_state(out):
     return {"s": out["s"][1], "speed": out["s_d"][1], "accel": out["s_dd"][1],
             "d": out["d"][1], "d_d": out["d_d"][1], "d_dd": out["d_dd"][1]}
@@ -118,7 +123,7 @@ def _rollout(tool_registry, scene, state, cycles, **kwargs):
 
 
 def test_frenet_first_cycle_matches_upstream(tool_registry):
-    out = tool_registry.invoke(T + "frenet_optimal", None, **HIGH, **HIGH_STATE)
+    out = tool_registry.invoke(T + "frenet_optimal", None, **HIGH, **HIGH_STATE, **UP)
     assert out["found"] and out["reason"] == "ok"
     assert out["cost"] == pytest.approx(UPSTREAM_HIGH_CYCLES[0][0], rel=1e-10)
     assert np.allclose(out["path"][:3], UPSTREAM_HIGH_FIRST_XY, rtol=0.0, atol=1e-9)
@@ -134,7 +139,7 @@ def test_frenet_first_cycle_matches_upstream(tool_registry):
 
 
 def test_frenet_rollout_matches_upstream(tool_registry):
-    outs = _rollout(tool_registry, HIGH, HIGH_STATE, 57)
+    outs = _rollout(tool_registry, HIGH, HIGH_STATE, 57, **UP)
     assert len(outs) == 57 and all(o["found"] for o in outs)
     for cycle, (cost, state, n_ok, n_speed, n_accel, n_hit) in UPSTREAM_HIGH_CYCLES.items():
         o = outs[cycle]
@@ -147,15 +152,35 @@ def test_frenet_rollout_matches_upstream(tool_registry):
     assert reached[0] == UPSTREAM_GOAL_CYCLE
 
 
-def test_frenet_trajectories_respect_limits_and_obstacles(tool_registry):
-    outs = _rollout(tool_registry, HIGH, HIGH_STATE, 56)
+def _polyline_clearance(path, obstacles):
+    """Smallest distance from the obstacle points to the polyline through ``path``."""
+    pts = np.asarray(path, dtype=float)
+    a, e = pts[:-1], np.diff(pts, axis=0)
+    best = math.inf
+    for ob in np.asarray(obstacles, dtype=float):
+        u = np.clip(np.sum((ob - a) * e, axis=1) / np.sum(e * e, axis=1), 0.0, 1.0)
+        best = min(best, float(np.min(np.linalg.norm(a + u[:, None] * e - ob, axis=1))))
+    return best
+
+
+def _assert_within_limits(out, obstacles, robot_radius=2.0, max_speed=50.0 / 3.6, max_accel=5.0,
+                          max_curvature=1.0, segments=True):
+    assert max(out["speed"]) <= max_speed + 1e-9
+    assert max(abs(a) for a in out["accel"]) <= max_accel + 1e-9
+    assert max(abs(c) for c in out["curvature"]) <= max_curvature + 1e-9
+    assert all(math.dist(p, ob) > robot_radius for p in out["path"] for ob in obstacles)
+    if segments:
+        assert _polyline_clearance(out["path"], obstacles) > robot_radius
+
+
+@pytest.mark.parametrize("variant", FRENET_VARIANTS, ids=["default", "upstream"])
+def test_frenet_trajectories_respect_limits_and_obstacles(tool_registry, variant):
+    outs = _rollout(tool_registry, HIGH, HIGH_STATE, 56, **variant)
+    assert len(outs) == 56 and all(o["found"] for o in outs)
     driven = [o["path"][1] for o in outs]
     assert min(math.dist(p, ob) for p in driven for ob in HIGH["obstacles"]) > 2.0
     for o in outs:
-        assert max(o["speed"]) <= 50.0 / 3.6 + 1e-9
-        assert max(abs(a) for a in o["accel"]) <= 5.0 + 1e-9
-        assert max(abs(c) for c in o["curvature"]) <= 1.0 + 1e-9
-        assert all(math.dist(p, ob) > 2.0 for p in o["path"] for ob in HIGH["obstacles"])
+        _assert_within_limits(o, HIGH["obstacles"], segments=not variant)
         assert np.allclose(np.diff(o["time"]), 0.2)
         assert len({len(o[k]) for k in ("path", "yaw", "curvature", "speed", "time", "s", "d")}) == 1
     # the first point of a cycle is where the previous cycle said the robot would be
@@ -171,7 +196,7 @@ def test_frenet_modes_match_upstream(tool_registry, modes):
     lateral, longitudinal = modes
     scene, state = (LOW, LOW_STATE) if lateral == "low_speed" else (HIGH, HIGH_STATE)
     outs = _rollout(tool_registry, scene, state, 30, lateral_mode=lateral,
-                    longitudinal_mode=longitudinal)
+                    longitudinal_mode=longitudinal, **UP)
     for cycle, (cost, expected, n_ok) in UPSTREAM_MODES[modes].items():
         o = outs[cycle]
         assert o["cost"] == pytest.approx(cost, rel=1e-9)
@@ -182,8 +207,10 @@ def test_frenet_modes_match_upstream(tool_registry, modes):
     assert not outs[-1]["found"] and outs[-1]["path"] == [] and outs[-1]["reason"] != "ok"
 
 
-def test_frenet_stopping_mode_stops_at_stop_s(tool_registry):
-    outs = _rollout(tool_registry, HIGH, HIGH_STATE, 30, longitudinal_mode="merging_and_stopping")
+@pytest.mark.parametrize("variant", FRENET_VARIANTS, ids=["default", "upstream"])
+def test_frenet_stopping_mode_stops_at_stop_s(tool_registry, variant):
+    outs = _rollout(tool_registry, HIGH, HIGH_STATE, 30, longitudinal_mode="merging_and_stopping",
+                    **variant)
     assert "stop_s" in outs[-1]["reason"] and outs[-1]["n_candidates"] == 0
     assert outs[-2]["s"][1] == pytest.approx(25.0, abs=0.5)
     assert outs[10]["s"][-1] == pytest.approx(25.0, abs=0.01)
@@ -204,9 +231,183 @@ def test_frenet_end_of_course_is_a_clean_exit(tool_registry):
     assert not out["found"] and "end of the reference" in out["reason"]
 
 
+#: A straight road along x, driven at the target speed on the centre line.
+STRAIGHT = dict(reference=[[0.0, 0.0], [20.0, 0.0], [40.0, 0.0], [60.0, 0.0]])
+CRUISE = dict(s=0.0, speed=30.0 / 3.6, accel=0.0, d=0.0)
+
+
+def _wall(sign):
+    """Obstacle points across the road at x = 30 m that leave only d = sign * 7 m free (radius 1.5)."""
+    return [[30.0, sign * float(y)] for y in range(-9, 6)]
+
+
+#: Upstream frenet_optimal_planning on STRAIGHT/CRUISE with ROBOT_RADIUS = 1.5 and _wall(+1):
+#: the only free offset is +MAX_ROAD_WIDTH, which arange(-7, 7, 1) leaves out -> path is None.
+UPSTREAM_WALL_LEFT_FREE = dict(n_ok=0, n_collision=210)
+#: The mirrored wall, _wall(-1): the free offset -MAX_ROAD_WIDTH is sampled.
+UPSTREAM_WALL_RIGHT_FREE = dict(
+    n_ok=10, n_collision=200, cost=60.492432884054956, d_end=-7.0, t_end=4.800000000000001,
+    state1=[1.6661944605195478, 8.326300475823047, -0.06932388117283955, -0.004752453462577129,
+            -0.00837799789640454, -0.009633063866995169])
+#: Upstream on STRAIGHT without obstacles, TARGET_SPEED = 8.0, D_T_S = 1.0, start speed 8.0:
+#: arange gives 5 horizons [4.0 .. 4.8] x 2 speeds [7, 8] x 14 offsets [-7 .. 6].
+UPSTREAM_GRID = dict(n_ok=140, cost=0.8)
+#: Upstream on STRAIGHT/CRUISE with ROBOT_RADIUS = 0.3 and one obstacle at (10.8, 0), between
+#: the samples x = 10.0 and x = 11.67 of the straight-ahead candidate: all 210 candidates
+#: pass and the best one stays on y = 0, i.e. drives through the obstacle.
+UPSTREAM_TUNNEL = dict(n_ok=210, cost=0.8, max_abs_y=0.0, nearest_sample=0.7999999999999989)
+TUNNEL_OBSTACLES = [[10.8, 0.0]]
+#: Upstream on STRAIGHT without obstacles, TARGET_SPEED = 8.0, D_T_S = 1.0, K_S_DOT = 0.0,
+#: start speed 9.5: the best candidate targets 8.0 (the nearest sampled speed, [7, 8]).
+UPSTREAM_FAST_START = dict(cost=1.0119921875000002, s_d_end=8.010875)
+
+
+def test_frenet_sampling_default_is_closed_and_counts_both_ends(tool_registry):
+    args = dict(STRAIGHT, s=0.0, speed=8.0, d=0.0, target_speed=8.0, d_t_s=1.0)
+    up = tool_registry.invoke(T + "frenet_optimal", None, **args, **UP)
+    assert (up["n_candidates"], up["n_feasible"]) == (UPSTREAM_GRID["n_ok"],) * 2
+    assert up["cost"] == pytest.approx(UPSTREAM_GRID["cost"], rel=1e-12)
+    closed = tool_registry.invoke(T + "frenet_optimal", None, **args)
+    assert closed == tool_registry.invoke(T + "frenet_optimal", None, **args, sampling="closed")
+    # 6 horizons [4.0 .. 5.0] x 3 speeds [7, 8, 9] x 15 offsets [-7 .. 7]
+    assert closed["n_candidates"] == 6 * 3 * 15 == closed["n_feasible"]
+    assert closed["cost"] == pytest.approx(0.8, rel=1e-12)  # k_t * 4 s, lateral plus longitudinal
+    # a width that is not a multiple of the step: -2.5, -2, -1, 0, 1, 2, 2.5
+    odd = tool_registry.invoke(T + "frenet_optimal", None, **args, max_road_width=2.5)
+    assert odd["n_candidates"] == 6 * 3 * 7
+    # more samples on each side of the target; a zero-width road keeps the centre line
+    wide = tool_registry.invoke(T + "frenet_optimal", None, **args, n_s_sample=2,
+                                max_road_width=0.0)
+    assert wide["n_candidates"] == 6 * 5 * 1 and wide["found"]
+    # no drift: 0.1-wide steps over [-0.7, 0.7], horizons in 0.1 s steps over [4, 5]
+    fine = tool_registry.invoke(T + "frenet_optimal", None, **args, max_road_width=0.7,
+                                d_road_w=0.1, dt=0.1)
+    assert fine["n_candidates"] == 11 * 3 * 15
+    assert np.allclose(np.diff(fine["time"]), 0.1)
+
+
+def test_frenet_closed_sampling_reaches_the_upper_ends(tool_registry):
+    # the far-left offset +max_road_width: only that one clears the wall
+    left = dict(STRAIGHT, obstacles=_wall(+1.0), robot_radius=1.5, **CRUISE)
+    up = tool_registry.invoke(T + "frenet_optimal", None, **left, **UP)
+    assert not up["found"] and "rejected" in up["reason"]
+    assert (up["n_feasible"], up["n_rejected_collision"]) == (
+        UPSTREAM_WALL_LEFT_FREE["n_ok"], UPSTREAM_WALL_LEFT_FREE["n_collision"])
+    for variant in ({}, {"collision_check": "upstream"}):
+        out = tool_registry.invoke(T + "frenet_optimal", None, **left, **variant)
+        assert out["found"] and out["reason"] == "ok"
+        assert out["d"][-1] == pytest.approx(7.0, abs=1e-9)
+        assert out["path"][-1][1] == pytest.approx(7.0, abs=1e-9)
+        _assert_within_limits(out, left["obstacles"], robot_radius=1.5)
+    # the horizon max_t, and the end condition of the trajectory itself
+    out = tool_registry.invoke(T + "frenet_optimal", None, **STRAIGHT, s=0.0, speed=5.0, d=2.0,
+                               min_t=5.0, max_t=5.0)
+    assert out["found"] and len(out["time"]) == 26
+    assert out["time"][-1] == pytest.approx(5.0, abs=1e-12)
+    assert out["d"][-1] == pytest.approx(0.0, abs=1e-9)
+    assert out["s_d"][-1] == pytest.approx(30.0 / 3.6, abs=1e-9)
+    with pytest.raises(ValueError):  # upstream's arange(5, 5, dt) is empty
+        tool_registry.invoke(T + "frenet_optimal", None, **STRAIGHT, **CRUISE, min_t=5.0,
+                             max_t=5.0, sampling="upstream")
+    # a target speed above target_speed: with no speed-error cost the least-jerk candidate
+    # wins, which is the sampled speed nearest to the current one
+    fast = dict(STRAIGHT, s=0.0, speed=9.5, d=0.0, target_speed=8.0, d_t_s=1.0, k_s_dot=0.0)
+    closed = tool_registry.invoke(T + "frenet_optimal", None, **fast)
+    up = tool_registry.invoke(T + "frenet_optimal", None, **fast, **UP)
+    assert closed["s_d"][-1] == pytest.approx(9.0, abs=1e-9)  # least jerk: the nearest speed
+    # upstream's grid stops at 8.0, and its trajectory one dt before the end condition
+    assert up["s_d"][-1] == pytest.approx(UPSTREAM_FAST_START["s_d_end"], abs=1e-9)
+    assert up["cost"] == pytest.approx(UPSTREAM_FAST_START["cost"], rel=1e-10)
+
+
+def test_frenet_closed_sampling_is_mirror_symmetric(tool_registry):
+    def scene(sign):
+        return dict(STRAIGHT, obstacles=[[18.0, sign * 0.4], [30.0, sign * -3.3], [42.0, sign * 2.6]],
+                    s=0.0, speed=20.0 / 3.6, accel=0.0, d=sign * 1.0, d_d=sign * 0.02,
+                    d_dd=sign * -0.01)
+
+    a = tool_registry.invoke(T + "frenet_optimal", None, **scene(+1.0))
+    b = tool_registry.invoke(T + "frenet_optimal", None, **scene(-1.0))
+    assert a["found"] and b["found"] and abs(a["d"][-1]) > 0.5
+    assert np.allclose(np.asarray(a["path"]) * [1.0, -1.0], b["path"], rtol=0.0, atol=1e-9)
+    for key in ("yaw", "curvature", "d", "d_d", "d_dd"):
+        assert np.allclose(a[key], -np.asarray(b[key]), rtol=0.0, atol=1e-9)
+    for key in ("speed", "accel", "time", "s", "s_d", "s_dd"):
+        assert np.allclose(a[key], b[key], rtol=0.0, atol=1e-9)
+    assert a["cost"] == pytest.approx(b["cost"], rel=1e-12)
+    counts = [k for k in a if k.startswith("n_")]
+    assert [a[k] for k in counts] == [b[k] for k in counts]
+    for out, sign in ((a, +1.0), (b, -1.0)):
+        _assert_within_limits(out, scene(sign)["obstacles"])
+
+    # the wall scene and its mirror image: closed sampling solves both, with mirrored paths ...
+    left = dict(STRAIGHT, obstacles=_wall(+1.0), robot_radius=1.5, **CRUISE)
+    right = dict(STRAIGHT, obstacles=_wall(-1.0), robot_radius=1.5, **CRUISE)
+    lo = tool_registry.invoke(T + "frenet_optimal", None, **left)
+    ro = tool_registry.invoke(T + "frenet_optimal", None, **right)
+    assert lo["found"] and ro["found"] and lo["n_feasible"] == ro["n_feasible"]
+    assert np.allclose(np.asarray(lo["path"]) * [1.0, -1.0], ro["path"], rtol=0.0, atol=1e-9)
+    # ... upstream's half-open grid only the one whose gap is at -max_road_width
+    up = tool_registry.invoke(T + "frenet_optimal", None, **right, **UP)
+    ref = UPSTREAM_WALL_RIGHT_FREE
+    assert up["found"] and up["cost"] == pytest.approx(ref["cost"], rel=1e-10)
+    assert (up["n_feasible"], up["n_rejected_collision"]) == (ref["n_ok"], ref["n_collision"])
+    assert [up[k][1] for k in STATE_KEYS] == pytest.approx(ref["state1"], abs=1e-9)
+    assert up["d"][-1] == pytest.approx(ref["d_end"], abs=1e-9)
+    assert up["time"][-1] == pytest.approx(ref["t_end"], abs=1e-12)
+    assert not tool_registry.invoke(T + "frenet_optimal", None, **left, **UP)["found"]
+
+
+@pytest.mark.parametrize("modes", list(UPSTREAM_MODES))
+def test_frenet_default_modes_respect_limits(tool_registry, modes):
+    lateral, longitudinal = modes
+    scene, state = (LOW, LOW_STATE) if lateral == "low_speed" else (HIGH, HIGH_STATE)
+    outs = _rollout(tool_registry, scene, state, 40, lateral_mode=lateral,
+                    longitudinal_mode=longitudinal)
+    good = [o for o in outs if o["found"]]
+    assert len(good) >= 10 and not outs[-1]["found"] and outs[-1]["reason"] != "ok"
+    for o in good:
+        _assert_within_limits(o, scene["obstacles"], robot_radius=scene.get("robot_radius", 2.0))
+        assert np.allclose(np.diff(o["time"]), 0.2)
+        assert o["time"][-1] <= 5.0 + 1e-9
+    if longitudinal == "merging_and_stopping" and lateral == "high_speed":
+        assert good[-1]["s"][1] == pytest.approx(25.0, abs=0.5)
+        assert good[0]["s_d"][-1] == pytest.approx(0.0, abs=1e-9)  # the end condition: at rest
+
+
+def test_frenet_collision_check_covers_the_path_between_samples(tool_registry):
+    args = dict(STRAIGHT, obstacles=TUNNEL_OBSTACLES, robot_radius=0.3, **CRUISE)
+    up = tool_registry.invoke(T + "frenet_optimal", None, **args, **UP)
+    ref = UPSTREAM_TUNNEL
+    assert up["found"] and up["n_feasible"] == ref["n_ok"]
+    assert up["cost"] == pytest.approx(ref["cost"], rel=1e-12)
+    assert max(abs(p[1]) for p in up["path"]) == pytest.approx(ref["max_abs_y"], abs=1e-12)
+    assert min(math.dist(p, TUNNEL_OBSTACLES[0]) for p in up["path"]) == pytest.approx(
+        ref["nearest_sample"], abs=1e-9)
+    assert _polyline_clearance(up["path"], TUNNEL_OBSTACLES) < 1e-9  # straight through it
+    for sampling in ("closed", "upstream"):
+        out = tool_registry.invoke(T + "frenet_optimal", None, **args, sampling=sampling)
+        assert out["found"] and out["n_rejected_collision"] > 0
+        assert _polyline_clearance(out["path"], TUNNEL_OBSTACLES) > 0.3
+        assert abs(out["d"][-1]) >= 1.0  # it swerves
+        _assert_within_limits(out, TUNNEL_OBSTACLES, robot_radius=0.3)
+
+
 def test_frenet_bad_arguments(tool_registry):
     with pytest.raises(ValueError):
         tool_registry.invoke(T + "frenet_optimal", None, **HIGH, **HIGH_STATE, lateral_mode="fast")
+    with pytest.raises(ValueError):
+        tool_registry.invoke(T + "frenet_optimal", None, **HIGH, **HIGH_STATE, sampling="open")
+    with pytest.raises(ValueError):
+        tool_registry.invoke(T + "frenet_optimal", None, **HIGH, **HIGH_STATE,
+                             collision_check="samples")
+    with pytest.raises(ValueError):
+        tool_registry.invoke(T + "frenet_optimal", None, **HIGH, **HIGH_STATE, max_t=3.0)
+    with pytest.raises(ValueError):
+        tool_registry.invoke(T + "frenet_optimal", None, **HIGH, **HIGH_STATE,
+                             max_road_width=math.inf)
+    with pytest.raises(ValueError):
+        tool_registry.invoke(T + "frenet_optimal", None, **HIGH, **HIGH_STATE, max_t=math.nan)
     with pytest.raises(ValueError):
         tool_registry.invoke(T + "frenet_optimal", None, **HIGH, **HIGH_STATE, dt=0.0)
     with pytest.raises(ValueError):

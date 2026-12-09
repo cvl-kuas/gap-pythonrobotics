@@ -50,7 +50,7 @@ out = ctx.tool(
 )
 # {"found": True, "path": [[1.35, 1.47], ...], "yaw": [...], "curvature": [...],
 #  "speed": [...], "time": [0.0, 0.2, ...], "s": [...], "d": [...],
-#  "cost": 3.54, "n_candidates": 210, "n_feasible": 30, "reason": "ok", ...}
+#  "cost": 3.22, "n_candidates": 270, "n_feasible": 37, "reason": "ok", ...}
 state = {k: out[src][1] for k, src in
          [("s", "s"), ("speed", "s_d"), ("accel", "s_dd"), ("d", "d"), ("d_d", "d_d"), ("d_dd", "d_dd")]}
 ```
@@ -117,15 +117,42 @@ swarm = ctx.tool("trajectory-generation.particle_swarm", start=[-40, -40], goal=
   time**, in the state you pass, in the output and in the converters.
   `speed`/`accel` *inputs* of `frenet_optimal` are `ds/dt` and `d2s/dt2`; the
   `speed`/`accel` *outputs* are Cartesian.
-- **Sampling ranges are half-open, as upstream.** Lateral offsets cover
-  `[-max_road_width, max_road_width)`, horizons `[min_t, max_t)`, target
-  speeds `n_s_sample` steps below the target up to (roughly) the target.
-  The trajectory itself is sampled on `[0, horizon)`, so its last point is
-  one `dt` before the end condition. Ties in cost go to the last candidate.
-- Obstacles in `frenet_optimal` are points checked only at the trajectory
-  samples; choose `robot_radius` larger than `speed * dt / 2`. The path is
-  cut where it runs past the end of the reference; `found` turns `False`
-  with fewer than two points left.
+- **`frenet_optimal` samples closed ranges by default; upstream's are
+  half-open.** Upstream builds every grid with `numpy.arange`, which leaves
+  out the upper end: the left road edge `+max_road_width` (the candidates
+  are lopsided about the lane centre), the horizon `max_t`, target speeds
+  above `target_speed`, the farthest stop point, and the trajectory's own
+  end time (its last point is one `dt` before the end condition, and the
+  terminal costs are read there). Float rounding lets an end slip in now and
+  then (with the default speeds `arange` does return `target_speed + d_t_s`),
+  so upstream's set also depends on the numbers. The default
+  `sampling="closed"` samples both ends, from integer counts: offsets
+  `k * d_road_w` within `[-max_road_width, max_road_width]` plus the two
+  edges (mirror-symmetric, always with 0), horizons `min_t + k * dt` plus
+  `max_t`, `2 * n + 1` speeds or stop points centred on the target, and
+  times `0 .. horizon` inclusive. `sampling="upstream"` reproduces
+  upstream. The closed set is larger (270 instead of 210 candidates per
+  cycle with the defaults), so costs and choices differ from upstream's.
+- **`frenet_optimal` checks collisions along the path by default.**
+  Obstacles are points; a candidate collides when a straight chord between
+  consecutive samples comes within `robot_radius` of one
+  (`collision_check="segment"`). Upstream tests the samples only
+  (`collision_check="upstream"`) and so drives through an obstacle that
+  falls between two samples (`speed * dt` apart) when `robot_radius` is
+  small. The chord still ignores the bulge of a curved path between
+  samples (at most `curvature * (speed * dt)^2 / 8`); keep some margin in
+  `robot_radius`. To compare with upstream number for number pass both
+  `sampling="upstream"` and `collision_check="upstream"`.
+- Ties in `frenet_optimal` cost go to the last candidate (as upstream):
+  between two equally good swerves the one to the left (`+d`) wins.
+  The path is cut where it runs past the end of the reference; `found`
+  turns `False` with fewer than two points left.
+- `frenet_optimal` with `lateral_mode="high_speed"` computes `dd/ds` as
+  `(dd/dt) / (ds/dt)` (upstream's formula, regularised with `1e-6`), which
+  is 0/0 at a standstill: at the final, stopped sample of a
+  `merging_and_stopping` trajectory `d_d`, `d_dd`, `yaw` and `curvature` are
+  not reliable (yaw snaps to the reference heading). Use `"low_speed"`
+  near a stop.
 - `cartesian_to_frenet` trusts that the reference point is the foot of the
   perpendicular from the vehicle; it does not project for you.
 - **`eta3_trajectory` corrects two upstream errors by default.** Upstream's
