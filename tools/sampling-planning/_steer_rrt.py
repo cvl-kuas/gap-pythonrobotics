@@ -23,12 +23,30 @@ sampling the goal. Deliberate deviations from upstream:
   unless ``confine=False``, when it stays inside ``bounds`` (upstream: no
   check; with the same random draws and ``confine=False`` the Dubins RRT
   returns upstream's path).
+- When confined, a sample is not lost just because the curve from its
+  nearest node swings out of the bounds: if that curve hits no obstacle, the
+  next-nearest nodes (up to ``_FALLBACK_NEAREST`` in all) are tried in order
+  of distance and the first whose curve is free and inside is used as the
+  "nearest" node. On upstream's Dubins demo this recovers most of the
+  success rate the bounds test costs (see SKILL.md); with ``confine=False``
+  it never triggers.
 - Parents are tried in order of increasing cost and only the first
   collision-free one is steered; rewiring steers only when the cost would
   improve. Same result as upstream's "steer everything" at a fraction of the
   cost. The nearest node is always a parent candidate (upstream drops the
   sample when its ball is empty), and a rewire shifts the costs of the whole
   subtree by the saving instead of re-steering every descendant.
+- Upstream bug, kept selectable (``upstream_near=True``, used by the
+  closed-loop planner's ``candidates="upstream"``): ``find_near_nodes``
+  builds its list with ``dist_list.index(d)``, so of several nodes at exactly
+  the same distance from the new node only the first is ever a parent or
+  rewiring candidate. Nodes share a distance when they share a position,
+  which is what every node that ``try_goal`` (Reeds-Shepp) or a goal sample
+  (Dubins) puts on the goal pose does: upstream re-routes the first goal
+  node through each cheaper new node and leaves the later ones on the route
+  they were created with. Here every near node is a candidate, so all goal
+  nodes end up on the cheapest route. The cheapest goal node, and with it
+  the returned path, is the same either way on every seed compared.
 - Upstream bug, kept selectable: the goal test compares headings with
   ``abs(node.yaw - goal.yaw)`` without wrapping, so a goal heading of
   ``pi`` (node headings live in ``[-pi, pi)``) or any goal heading outside
@@ -40,6 +58,15 @@ sampling the goal. Deliberate deviations from upstream:
   paths starting from the old position. Here the new path is closed onto the
   node's position, so the tree stays connected. A failed LQR roll-out is "no
   edge" (upstream raises ``IndexError``), as is an edge of zero length.
+- ``upstream_tree=True`` (``lqr_rrt_star(variant="upstream")``) undoes the
+  corrections that change which tree is grown, for comparison with upstream
+  node for node: edges are tested at their sample points only, the last hop
+  onto the goal is not tested, a sample whose ball is empty is dropped,
+  ``find_near_nodes`` is upstream's (previous item but one) and so is the
+  rewire: the rewired node moves to the end of the new roll-out, its
+  children keep paths that start where it used to be, and the costs below
+  are recomputed as fresh roll-out lengths between node positions. Such a
+  path can cross an obstacle between samples; the tool re-checks it.
 """
 
 from __future__ import annotations
@@ -52,6 +79,7 @@ from . import _dubins, _lqr, _reeds_shepp
 from ._collision import polyline_free, segment_free
 
 _GOAL_YAW_TH = math.radians(1.0)  # upstream goal_yaw_th
+_FALLBACK_NEAREST = 10  # nodes tried for a sample whose curve leaves the bounds
 
 
 class _Edge:
@@ -164,8 +192,9 @@ class Tree:
     """Tree of poses; every node stores the sampled edge from its parent."""
 
     def __init__(self, start, goal, centres, radii, bounds, steer, goal_xy_th, goal_yaw_th,
-                 wrap_yaw):
+                 wrap_yaw, upstream_tree=False):
         self.start, self.goal = start, goal
+        self.upstream_tree = upstream_tree
         self.centres, self.radii, self.bounds = centres, radii, bounds
         self.steer = steer
         self.goal_xy_th, self.goal_yaw_th, self.wrap_yaw = goal_xy_th, goal_yaw_th, wrap_yaw
@@ -174,9 +203,27 @@ class Tree:
         self.cost = [0.0]
         self.edge: list[_Edge | None] = [None]
         self.children: list[list[int]] = [[]]
+        # (node, edge): every collision-free edge from a tree node onto the
+        # goal pose that ``try_goal`` found, and the goal nodes they created.
+        self.goal_links: list[tuple[int, _Edge]] = []
+        self.goal_link_nodes: set[int] = set()
 
     def free(self, edge: _Edge) -> bool:
+        if self.upstream_tree:  # upstream check_collision: the samples only
+            b, c = self.bounds, self.centres
+            if b is not None and not np.all((edge.xy >= b[:2]) & (edge.xy <= b[2:])):
+                return False
+            d2 = (edge.xy[:, None, 0] - c[None, :, 0]) ** 2 + (edge.xy[:, None, 1]
+                                                               - c[None, :, 1]) ** 2
+            return bool(np.all(d2 > (self.radii**2)[None, :]))
         return polyline_free(edge.xy, self.centres, self.radii, self.bounds)
+
+    def only_leaves_bounds(self, edge: _Edge) -> bool:
+        """True iff ``edge`` hits no obstacle but leaves the bounds."""
+        if self.bounds is None or self.upstream_tree:
+            return False
+        return (polyline_free(edge.xy, self.centres, self.radii, None)
+                and not polyline_free(edge.xy, self.centres, self.radii, self.bounds))
 
     def add(self, parent: int, edge: _Edge) -> int:
         self.pose.append((float(edge.xy[-1, 0]), float(edge.xy[-1, 1]), float(edge.yaw[-1])))
@@ -199,6 +246,24 @@ class Tree:
             self.cost[j] += delta
             stack.extend(self.children[j])
 
+    def reparent_upstream(self, i: int, parent: int, edge: _Edge) -> None:
+        """Upstream LQR ``rewire``: node ``i`` *becomes* the end of ``edge``
+        (which stops short of it) while its children keep the paths that
+        start at its old position, and every cost below is recomputed as a
+        fresh steering cost between the node positions."""
+        self.children[self.parent[i]].remove(i)
+        self.parent[i] = parent
+        self.children[parent].append(i)
+        self.edge[i] = edge
+        self.pose[i] = (float(edge.xy[-1, 0]), float(edge.xy[-1, 1]), float(edge.yaw[-1]))
+        self.cost[i] = self.cost[parent] + edge.cost
+        self._propagate_upstream(i)
+
+    def _propagate_upstream(self, i: int) -> None:  # propagate_cost_to_leaves
+        for j in sorted(self.children[i]):
+            self.cost[j] = self.cost[i] + self.steer.cost(self.pose[i], self.pose[j])
+            self._propagate_upstream(j)
+
     def yaw_error(self, yaw: float, goal_yaw: float | None = None) -> float:
         d = yaw - (self.goal[2] if goal_yaw is None else goal_yaw)
         if self.wrap_yaw:
@@ -215,7 +280,7 @@ class Tree:
                 continue
             if self.steer.has_yaw and self.yaw_error(p[2]) > yaw_th:
                 continue
-            if (p[0], p[1]) != (gx, gy) and not segment_free(
+            if not self.upstream_tree and (p[0], p[1]) != (gx, gy) and not segment_free(
                     p[:2], (gx, gy), self.centres, self.radii):
                 continue
             out.append(i)
@@ -226,11 +291,12 @@ class Tree:
         idx = self.goal_indices(self.goal_xy_th, self.goal_yaw_th)
         return min(idx, key=lambda i: self.cost[i]) if idx else None
 
-    def course(self, i: int):
+    def course(self, i: int, tail: _Edge | None = None):
         """Upstream ``generate_final_course``, start → goal: ``(xy, yaw,
         dirs)`` arrays made of the start pose, every edge down to node ``i``
-        and the goal pose (consecutive duplicates included)."""
-        chain = []
+        (then ``tail``, an edge from node ``i``, when given) and the goal
+        pose (consecutive duplicates included)."""
+        chain = [] if tail is None else [tail]
         while self.parent[i] != -1:
             chain.append(self.edge[i])
             i = self.parent[i]
@@ -265,15 +331,18 @@ def simplify(xy, yaw, dirs, start, goal):
 
 def grow(start, goal, centres, radii, bounds, steer, *, rng, max_iter, goal_sample_rate,
          star, connect_circle_dist=50.0, try_goal=False, search_until_max_iter=True,
-         goal_xy_th=0.5, goal_yaw_th=_GOAL_YAW_TH, wrap_yaw=True, confine=True):
+         goal_xy_th=0.5, goal_yaw_th=_GOAL_YAW_TH, wrap_yaw=True, confine=True,
+         upstream_near=False, upstream_tree=False):
     """Grow the tree. Returns ``(tree, goal node or None, iterations)``.
 
     ``goal_sample_rate=None`` never samples the goal (Reeds-Shepp RRT*);
     ``try_goal`` steers every new node to the goal instead. ``confine=False``
     lets edges leave ``bounds`` (upstream: it is the sampling area only).
+    ``upstream_near`` reproduces upstream's ``find_near_nodes`` and
+    ``upstream_tree`` its unchecked tree (both: see module docstring).
     """
-    tree = Tree(start, goal, centres, radii, bounds if confine else None, steer, goal_xy_th,
-                goal_yaw_th, wrap_yaw)
+    tree = Tree(start, goal, centres, radii, np.asarray(bounds) if confine else None, steer,
+                goal_xy_th, goal_yaw_th, wrap_yaw, upstream_tree)
     goal_pose = tuple(goal)
     xy = np.empty((2 * max_iter + 1, 2))  # node positions (try_goal adds a second node)
     xy[0] = start[:2]
@@ -294,18 +363,32 @@ def grow(start, goal, centres, radii, bounds, steer, *, rng, max_iter, goal_samp
         nearest = int(np.argmin(d2))
         edge = steer.path(tree.pose[nearest], rnd)
         added = None
-        if edge is not None and tree.free(edge):
+        if edge is not None and not tree.free(edge):
+            outside, edge = tree.only_leaves_bounds(edge), None
+            if outside:
+                # The curve from the nearest node is collision-free but swings
+                # out of the bounds: try the next-nearest nodes instead of
+                # losing the sample (never happens with confine=False).
+                for j in np.argsort(d2, kind="stable")[1:_FALLBACK_NEAREST].tolist():
+                    e = steer.path(tree.pose[j], rnd)
+                    if e is not None and tree.free(e):
+                        nearest, edge = j, e
+                        break
+        if edge is not None:
             if not star:
                 added = tree.add(nearest, edge)
                 register(added)
             else:
-                added = _insert_star(tree, xy, n, nearest, edge, connect_circle_dist)
+                added = _insert_star(tree, xy, n, nearest, edge, connect_circle_dist,
+                                     upstream_near)
                 if added is not None:
                     register(added)
                     if try_goal:
                         to_goal = steer.path(tree.pose[added], goal_pose)
                         if to_goal is not None and tree.free(to_goal):
-                            register(tree.add(added, to_goal))
+                            tree.goal_links.append((added, to_goal))
+                            tree.goal_link_nodes.add(tree.add(added, to_goal))
+                            register(len(tree.pose) - 1)
         if not search_until_max_iter and added is not None:
             best = tree.best_goal_node()
             if best is not None:
@@ -313,7 +396,7 @@ def grow(start, goal, centres, radii, bounds, steer, *, rng, max_iter, goal_samp
     return tree, tree.best_goal_node(), max_iter
 
 
-def _insert_star(tree: Tree, xy, n, nearest, edge, connect_circle_dist):
+def _insert_star(tree: Tree, xy, n, nearest, edge, connect_circle_dist, upstream_near=False):
     """Upstream ``choose_parent`` + ``rewire`` for the node ``edge`` ends on."""
     steer = tree.steer
     new = (float(edge.xy[-1, 0]), float(edge.xy[-1, 1]), float(edge.yaw[-1]))
@@ -321,7 +404,14 @@ def _insert_star(tree: Tree, xy, n, nearest, edge, connect_circle_dist):
     radius = connect_circle_dist * math.sqrt(math.log(count) / count)
     d2 = (xy[:n, 0] - new[0]) ** 2 + (xy[:n, 1] - new[1]) ** 2
     near = np.flatnonzero(d2 <= radius**2).tolist()
-    candidates = near if nearest in near else near + [nearest]
+    if upstream_near:
+        # ``[dist_list.index(d) for d in dist_list if d <= r**2]``: a node at
+        # exactly the same distance as an earlier one is replaced by it.
+        first: dict = {}
+        for j, d in enumerate(d2.tolist()):
+            first.setdefault(d, j)
+        near = list(dict.fromkeys(first[d] for d in d2[near].tolist()))
+    candidates = near if nearest in near or tree.upstream_tree else near + [nearest]
     costs = [(tree.cost[j] + steer.cost(tree.pose[j], new), j) for j in candidates]
     costs.sort()
     idx = None
@@ -342,6 +432,11 @@ def _insert_star(tree: Tree, xy, n, nearest, edge, connect_circle_dist):
             continue
         e = steer.path(new, tree.pose[j])
         if e is None:
+            continue
+        if tree.upstream_tree:
+            if tree.free(e):
+                tree.reparent_upstream(j, idx, e)
+                xy[j] = tree.pose[j][:2]
             continue
         if not steer.exact:
             e = _close(e, tree.pose[j])

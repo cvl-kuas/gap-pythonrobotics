@@ -372,14 +372,37 @@ UPSTREAM_LQR = {
 #: lqr_rrt_star.py demo, max_iter=100, random.seed(0..29): [min, max] length
 #: [m] of the 22 seeds that found a path (median 21.59).
 UPSTREAM_LQR_RRT_STAR_BAND = (18.661, 27.854)
+#: lqr_rrt_star.py, numpy-driven (the module's ``random`` replaced by an
+#: object drawing from default_rng(seed)), per seed: (length [m] of the path
+#: upstream returns, its exact segment-to-circle clearance [m]) or None when
+#: upstream finds no path. A negative clearance means upstream's path cuts
+#: through an obstacle between two of its sample points.
+#: "demo": lqr_rrt_star.py's own scene, max_iter=100.
+UPSTREAM_LQR_RRT_STAR_DEMO = {
+    0: (21.016768913450115, 0.3864), 1: (21.749036697298507, 0.0994),
+    2: (23.112515727445125, 0.2722), 3: (21.781153702498024, 0.4154),
+    4: (24.6913230202189, -0.0981), 5: (22.16879671362808, 0.2264), 6: None, 7: None,
+}
+#: "wide": the Dubins demo's obstacles, start (0, 0), goal (6, 10), max_iter=60.
+UPSTREAM_LQR_RRT_STAR_WIDE = {
+    0: (35.65017613036636, 0.0927), 1: (33.33121943824588, 0.0711),
+    2: (29.583464378450433, -0.1190), 3: (37.9740201054417, -0.0753),
+    4: (36.56919122076619, 0.0287), 5: (34.1396924989105, 0.8510),
+}
 #: batch_informed_rrt_star.py demo, numpy-driven: path length [m] per seed.
 UPSTREAM_BIT_40 = {0: None, 1: 10.5382, 2: None, 3: 10.6180, 4: None, 5: None, 6: 10.2398,
                    7: 11.1058}
 UPSTREAM_BIT_80 = {0: 12.2313, 4: 31.2738, 9: 16.0716}
-#: closed_loop_rrt_star_car.py demo, max_iter=40, numpy-driven: time stamp
-#: [s] of the last simulated state upstream records (one dt before the state
-#: that passes its goal test, which the port records too).
-UPSTREAM_CLOSED_LOOP_TIME = {0: 14.10, 1: 12.70}
+#: Same with maxIter=160, seeds 0..9: upstream never reconnects the goal, so
+#: every path is the one it had at 80 iterations (seed 4: a 31 m detour).
+UPSTREAM_BIT_160 = {0: 12.2313, 1: 10.5382, 2: None, 3: 10.6180, 4: 31.2738, 5: None, 6: 10.2398,
+                    7: 11.1058, 8: 10.9709, 9: 16.0716}
+#: closed_loop_rrt_star_car.py demo, max_iter=40, numpy-driven: (time stamp
+#: [s] of the last simulated state upstream records — one dt before the
+#: state that passes its goal test, which the port records too —, number of
+#: states upstream returns, counting the goal pose it appends).
+UPSTREAM_CLOSED_LOOP = {0: (14.10, 284), 1: (12.70, 256), 2: (14.45, 291), 3: (15.80, 318),
+                        4: (17.20, 346), 5: (14.05, 283)}
 
 
 def _dubins_scene():
@@ -631,7 +654,58 @@ def test_lqr_planner_clean_exit_and_errors(tool_registry):
                                  **dict(dict(start=[0.0, 0.0], goal=[1.0, 1.0]), **bad))
 
 
+def _lqr_wide_scene():
+    return dict(start=[0.0, 0.0], goal=[6.0, 10.0], bounds=BOUNDS,
+                obstacles=_dubins_scene()["obstacles"])
+
+
+@pytest.mark.parametrize("scene, max_iter, reference", [
+    (_lqr_scene, 100, UPSTREAM_LQR_RRT_STAR_DEMO),
+    (_lqr_wide_scene, 60, UPSTREAM_LQR_RRT_STAR_WIDE),
+], ids=["demo", "wide"])
+def test_lqr_rrt_star_upstream_variant_is_exact(tool_registry, scene, max_iter, reference):
+    # variant="upstream" grows upstream's tree node for node (point-sampled
+    # collision test, unchecked goal hop, upstream's rewire), so with the
+    # same random draws it has upstream's path — which the port only returns
+    # when it really is collision-free.
+    scene = scene()
+    solved = collided = 0
+    for seed, expected in reference.items():
+        out = tool_registry.invoke("sampling-planning.lqr_rrt_star", None, seed=seed,
+                                   max_iter=max_iter, riccati="upstream",
+                                   stay_in_bounds=False, variant="upstream", **scene)
+        if expected is None:
+            assert not out["found"] and out["reason"].startswith("no path found"), seed
+        elif expected[1] <= 0.0:  # upstream's own path crosses an obstacle
+            collided += 1
+            assert not out["found"] and "crosses an obstacle" in out["reason"], seed
+            assert out["path"] == [] and out["iterations"] == max_iter
+        else:
+            solved += 1
+            assert out["found"], seed
+            assert out["length"] == pytest.approx(expected[0], rel=1e-12), seed
+            assert out["path"][0] == scene["start"] and out["path"][-1] == scene["goal"]
+            assert _clearance(out["path"], scene["obstacles"], 0.0) == pytest.approx(
+                expected[1], abs=1e-4), seed
+    assert solved >= 4 and collided >= 1
+
+
+def test_lqr_rrt_star_default_repairs_upstream_collision(tool_registry):
+    # Seed 4 of the demo: upstream's path cuts 0.098 m into an obstacle. The
+    # default tree, grown from the same draws, tests whole segments.
+    scene = _lqr_scene()
+    assert UPSTREAM_LQR_RRT_STAR_DEMO[4][1] < 0
+    out = tool_registry.invoke("sampling-planning.lqr_rrt_star", None, seed=4, max_iter=100,
+                               riccati="upstream", stay_in_bounds=False, **scene)
+    assert out["found"] and _clearance(out["path"], scene["obstacles"], 0.0) > 0
+    assert out == tool_registry.invoke("sampling-planning.lqr_rrt_star", None, seed=4,
+                                       max_iter=100, riccati="upstream",
+                                       stay_in_bounds=False, variant="checked", **scene)
+
+
 def test_lqr_rrt_star_length_in_upstream_band(tool_registry):
+    # The default (checked) tree differs from upstream's as soon as one edge
+    # is rejected or rewired differently, so it is compared by length band.
     scene = _lqr_scene()
     runs = [tool_registry.invoke("sampling-planning.lqr_rrt_star", None, seed=s, max_iter=100,
                                  riccati="upstream", stay_in_bounds=False, **scene)
@@ -659,26 +733,103 @@ def test_new_point_planners_find_collision_free_path(tool_registry, name):
 
 def test_bit_star_reproduces_upstream(tool_registry):
     name = "sampling-planning.batch_informed_rrt_star"
-    _check_lengths(tool_registry, name, _bit_scene(), UPSTREAM_BIT_40, max_iter=40)
-    _check_lengths(tool_registry, name, _bit_scene(), UPSTREAM_BIT_80)  # default max_iter=80
+    _check_lengths(tool_registry, name, _bit_scene(), UPSTREAM_BIT_40, max_iter=40,
+                   variant="upstream")
+    _check_lengths(tool_registry, name, _bit_scene(), UPSTREAM_BIT_80,  # default max_iter=80
+                   variant="upstream")
+    # More budget does not help upstream's variant: the first path is final.
+    _check_lengths(tool_registry, name, _bit_scene(), {4: UPSTREAM_BIT_160[4]}, max_iter=160,
+                   variant="upstream")
+    assert UPSTREAM_BIT_160[4] == UPSTREAM_BIT_80[4]
+
+
+def test_bit_star_default_beats_upstream_variant(tool_registry):
+    name = "sampling-planning.batch_informed_rrt_star"
+    scene = _bit_scene()
+    direct = math.dist(scene["start"], scene["goal"])
+    runs = {s: tool_registry.invoke(name, None, seed=s, max_iter=160, **scene)
+            for s in UPSTREAM_BIT_160}
+    assert runs[0] == tool_registry.invoke(name, None, seed=0, max_iter=160,
+                                           variant="bit_star", **scene)
+    for out in runs.values():
+        assert out["found"] and out["reason"] == "ok" and out["iterations"] == 160
+        assert out["path"][0] == scene["start"] and out["path"][-1] == scene["goal"]
+        assert _clearance(out["path"], scene["obstacles"], 0.0) > 0
+        assert _in_bounds(out["path"], scene["bounds"])
+        assert out["length"] == pytest.approx(_length(out["path"])) and out["length"] >= direct
+        # Graph edges are at most connect_radius long.
+        assert max(math.dist(a, b) for a, b in zip(out["path"], out["path"][1:],
+                                                   strict=False)) <= 2.0 + 1e-9
+    # Same budget, same scene, upstream's own numbers: it leaves seeds
+    # unsolved, the default solves all; where both solve, the default is
+    # never longer, and clearly shorter on average.
+    both = [s for s, v in UPSTREAM_BIT_160.items() if v is not None]
+    assert len(both) < len(runs)
+    assert all(runs[s]["length"] <= UPSTREAM_BIT_160[s] for s in both)
+    assert (statistics.fmean(runs[s]["length"] for s in both)
+            < 0.85 * statistics.fmean(UPSTREAM_BIT_160[s] for s in both))
+    # The known bad seed: upstream's 31 m detour becomes a near-direct path.
+    assert runs[4]["length"] < 1.15 * direct < 0.5 * UPSTREAM_BIT_160[4]
+
+
+@pytest.mark.parametrize("seed", [0, 4, 5])
+def test_bit_star_length_never_increases_with_budget(tool_registry, seed):
+    # A run with a larger max_iter continues the smaller one (same draws),
+    # and rewiring / goal reconnection only ever lower the tree cost.
+    name = "sampling-planning.batch_informed_rrt_star"
+    scene = _bit_scene()
+    lengths = []
+    for max_iter in (30, 60, 90, 120, 180, 320):
+        out = tool_registry.invoke(name, None, seed=seed, max_iter=max_iter, **scene)
+        assert out["iterations"] == max_iter
+        if lengths:
+            assert out["found"]  # a path once found is never lost
+        if out["found"]:
+            assert _clearance(out["path"], scene["obstacles"], 0.0) > 0
+            lengths.append(out["length"])
+    assert len(lengths) >= 4
+    assert all(b <= a for a, b in zip(lengths, lengths[1:], strict=False))
+    assert lengths[-1] < lengths[0] - 1.0  # and it does improve
+    # Converges towards the optimum, which is at least the straight line.
+    direct = math.dist(scene["start"], scene["goal"])
+    assert direct < lengths[-1] < 1.06 * direct
+
+
+def test_bit_star_default_approaches_the_true_optimum(tool_registry):
+    # One disc between start and goal: the shortest path is two tangents and
+    # the arc between them, in closed form.
+    name = "sampling-planning.batch_informed_rrt_star"
+    scene = dict(start=[0.0, 5.0], goal=[10.0, 5.0], obstacles=[[5.0, 5.0, 2.0]],
+                 bounds=[0.0, 0.0, 10.0, 10.0])
+    optimum = 2.0 * math.sqrt(5.0**2 - 2.0**2) + 2.0 * 2.0 * math.asin(2.0 / 5.0)
+    for seed in (0, 1, 2):
+        out = tool_registry.invoke(name, None, seed=seed, max_iter=400, **scene)
+        assert out["found"] and _clearance(out["path"], scene["obstacles"], 0.0) > 0
+        assert optimum < out["length"] < 1.01 * optimum
+    # Upstream's variant stops at its first path, 2-3 % above the optimum.
+    first = tool_registry.invoke(name, None, seed=0, max_iter=200, variant="upstream", **scene)
+    assert first["found"] and first["length"] > 1.02 * optimum
 
 
 def test_bit_star_radius_and_smoothing(tool_registry):
     name = "sampling-planning.batch_informed_rrt_star"
     scene = dict(_bit_scene(), robot_radius=0.3, max_iter=150)
-    out = next(o for o in (tool_registry.invoke(name, None, seed=s, **scene) for s in range(6))
-               if o["found"])
-    assert out["iterations"] == 150
-    assert _clearance(out["path"], scene["obstacles"], 0.3) > 0
+    for variant in ("bit_star", "upstream"):
+        out = next(o for o in (tool_registry.invoke(name, None, seed=s, variant=variant,
+                                                    **scene) for s in range(6))
+                   if o["found"])
+        assert out["iterations"] == 150
+        assert _clearance(out["path"], scene["obstacles"], 0.3) > 0
     # Seed 4 of the demo is upstream's 31 m detour; shortcutting repairs it.
-    raw = tool_registry.invoke(name, None, seed=4, **_bit_scene())
-    smooth = tool_registry.invoke(name, None, seed=4, smooth=True, **_bit_scene())
+    raw = tool_registry.invoke(name, None, seed=4, variant="upstream", **_bit_scene())
+    smooth = tool_registry.invoke(name, None, seed=4, variant="upstream", smooth=True,
+                                  **_bit_scene())
     direct = math.dist(scene["start"], scene["goal"])
     assert direct <= smooth["length"] < 0.5 * raw["length"]
     assert _clearance(smooth["path"], scene["obstacles"], 0.0) > 0
 
 
-@pytest.mark.parametrize("seed", sorted(UPSTREAM_CLOSED_LOOP_TIME))
+@pytest.mark.parametrize("seed", [0, 1])
 def test_closed_loop_rrt_star_matches_upstream_and_is_drivable(tool_registry, seed):
     scene = _closed_loop_scene()
     out = tool_registry.invoke("sampling-planning.closed_loop_rrt_star", None, seed=seed,
@@ -686,7 +837,7 @@ def test_closed_loop_rrt_star_matches_upstream_and_is_drivable(tool_registry, se
     assert out["found"] and out["reason"] == "ok" and out["iterations"] == 40
     dt, wheelbase = 0.05, 0.9
     # The port also records the state that passed the goal test: one dt more.
-    assert out["travel_time"] == pytest.approx(UPSTREAM_CLOSED_LOOP_TIME[seed] + dt, abs=1e-6)
+    assert out["travel_time"] == pytest.approx(UPSTREAM_CLOSED_LOOP[seed][0] + dt, abs=1e-6)
     path, yaw, v, t = out["path"], out["yaw"], out["v"], out["time"]
     n = len(path)
     assert n == len(yaw) == len(v) == len(t) == len(out["accel"]) == len(out["steer"])
@@ -712,6 +863,57 @@ def test_closed_loop_rrt_star_matches_upstream_and_is_drivable(tool_registry, se
     ref = out["reference_path"]
     assert ref[0] == scene["start"][:2] and ref[-1] == scene["goal"][:2]
     assert _clearance(ref, scene["obstacles"], 0.0) > 0
+
+
+def test_closed_loop_rrt_star_candidate_sets(tool_registry):
+    # Upstream's find_near_nodes only ever sees the first of several nodes at
+    # the same distance, so of the nodes on the goal pose only the first is
+    # rewired; the others keep the route they were created with and are what
+    # upstream's closed-loop search drives. candidates="upstream" reproduces
+    # that set (exact on every seed, including 2 and 4 where the correctly
+    # rewired tree alone gives another answer); the default drives every
+    # connection onto the goal, a superset.
+    scene, dt = _closed_loop_scene(), 0.05
+    name = "sampling-planning.closed_loop_rrt_star"
+    for seed in (2, 3, 4, 5):
+        t_up, n_up = UPSTREAM_CLOSED_LOOP[seed]
+        up = tool_registry.invoke(name, None, seed=seed, stay_in_bounds=False,
+                                  candidates="upstream", **scene)
+        assert up["found"] and up["travel_time"] == pytest.approx(t_up + dt, abs=1e-6), seed
+        assert len(up["path"]) == n_up, seed
+        out = tool_registry.invoke(name, None, seed=seed, stay_in_bounds=False, **scene)
+        assert out["found"] and out["travel_time"] <= up["travel_time"] + 1e-9, seed
+        assert _clearance(out["path"], scene["obstacles"], 0.0) > 0
+        assert out["reference_path"][-1] == scene["goal"][:2]
+        if seed == 4:
+            # Upstream's rewire of the first goal node discarded the route
+            # that tracks fastest; the default still has it.
+            assert out["travel_time"] == pytest.approx(14.90, abs=1e-6)
+            assert out["travel_time"] < up["travel_time"] - 2.0
+        else:
+            assert out["travel_time"] == pytest.approx(up["travel_time"], abs=1e-9)
+    with pytest.raises(ValueError):
+        tool_registry.invoke(name, None, candidates="best", **scene)
+
+
+def test_stay_in_bounds_keeps_most_of_the_success_rate(tool_registry):
+    # rrt_dubins on upstream's demo, 100 iterations, seeds 0..39. Port,
+    # measured: 39 solved with stay_in_bounds=False (curves may leave the
+    # box); 33 when every curve that leaves it is simply dropped; 38 with the
+    # next-nearest-node fallback that is the default.
+    scene = dict(_dubins_scene(), max_iter=100)
+    runs = [tool_registry.invoke("sampling-planning.rrt_dubins", None, seed=s, **scene)
+            for s in range(40)]
+    solved = [r for r in runs if r["found"]]
+    assert len(solved) >= 37
+    assert all(_in_bounds(r["path"], scene["bounds"]) for r in solved)
+    assert all(_clearance(r["path"], scene["obstacles"], 0.0) > 0 for r in solved)
+    assert all(r["path"][0] == [0.0, 0.0] and r["path"][-1] == [10.0, 10.0] for r in solved)
+    # Without bounds some of the same seeds leave the box: the test above is
+    # not vacuous.
+    free = [tool_registry.invoke("sampling-planning.rrt_dubins", None, seed=s,
+                                 stay_in_bounds=False, **scene) for s in range(12)]
+    assert any(r["found"] and not _in_bounds(r["path"], scene["bounds"]) for r in free)
 
 
 def test_closed_loop_rrt_star_from_another_start_pose(tool_registry):
@@ -777,9 +979,11 @@ def test_new_planners_invalid_arguments_raise(tool_registry):
     for name, cases in {
         "sampling-planning.lqr_rrt_star": (dict(step_size=1.5), dict(riccati="x"),
                                            dict(max_iter=0), dict(goal_sample_rate=-1),
-                                           dict(start=[0.0, 0.0, 0.0])),
+                                           dict(start=[0.0, 0.0, 0.0]),
+                                           dict(variant="bit_star")),
         "sampling-planning.batch_informed_rrt_star": (dict(max_iter=0), dict(batch_size=1),
                                                       dict(connect_radius=0.0),
+                                                      dict(variant="gammell"),
                                                       dict(bounds=[8, -2, -2, 8]),
                                                       dict(obstacles=[[2.0, 2.0, -0.5]])),
     }.items():

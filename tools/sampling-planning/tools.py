@@ -506,9 +506,12 @@ def rrt_dubins(
             ``"upstream"`` reproduces upstream's unwrapped
             ``abs(yaw - goal_yaw)``, which never accepts a goal heading of
             ``pi`` or outside ``[-pi, pi)``.
-        stay_in_bounds: ``True`` rejects every edge that leaves ``bounds``;
-            ``False`` is upstream's behaviour, where ``bounds`` only limits
-            the samples and curves may swing outside it.
+        stay_in_bounds: ``True`` rejects every edge that leaves ``bounds``
+            (a sample whose collision-free curve from the nearest node
+            leaves it is joined from one of the next-nearest nodes when
+            that curve stays inside); ``False`` is upstream's behaviour,
+            where ``bounds`` only limits the samples and curves may swing
+            outside it.
         seed: Seed of the random generator; ``None`` is non-deterministic.
     """
     _check_curve_args(curvature, step_size, max_iter, goal_sample_rate,
@@ -568,9 +571,12 @@ def rrt_star_dubins(
             ``"upstream"`` reproduces upstream's unwrapped
             ``abs(yaw - goal_yaw)``, which never accepts a goal heading of
             ``pi`` or outside ``[-pi, pi)``.
-        stay_in_bounds: ``True`` rejects every edge that leaves ``bounds``;
-            ``False`` is upstream's behaviour, where ``bounds`` only limits
-            the samples and curves may swing outside it.
+        stay_in_bounds: ``True`` rejects every edge that leaves ``bounds``
+            (a sample whose collision-free curve from the nearest node
+            leaves it is joined from one of the next-nearest nodes when
+            that curve stays inside); ``False`` is upstream's behaviour,
+            where ``bounds`` only limits the samples and curves may swing
+            outside it.
         seed: Seed of the random generator; ``None`` is non-deterministic.
     """
     _check_curve_args(curvature, step_size, max_iter, goal_sample_rate, connect_circle_dist,
@@ -629,9 +635,12 @@ def rrt_star_reeds_shepp(
             ``"upstream"`` reproduces upstream's unwrapped
             ``abs(yaw - goal_yaw)``, which never accepts a goal heading of
             ``pi`` or outside ``[-pi, pi)``.
-        stay_in_bounds: ``True`` rejects every edge that leaves ``bounds``;
-            ``False`` is upstream's behaviour, where ``bounds`` only limits
-            the samples and curves may swing outside it.
+        stay_in_bounds: ``True`` rejects every edge that leaves ``bounds``
+            (a sample whose collision-free curve from the nearest node
+            leaves it is joined from one of the next-nearest nodes when
+            that curve stays inside); ``False`` is upstream's behaviour,
+            where ``bounds`` only limits the samples and curves may swing
+            outside it.
         seed: Seed of the random generator; ``None`` is non-deterministic.
     """
     _check_curve_args(curvature, step_size, max_iter, 0, connect_circle_dist,
@@ -717,6 +726,7 @@ def lqr_rrt_star(
     goal_dist: float = 0.1,
     riccati: str = "matrix",
     stay_in_bounds: bool = True,
+    variant: str = "checked",
     seed: int | None = None,
 ) -> SampledPath:
     """LQR-RRT*: RRT* whose edges are ``lqr_planner`` roll-outs.
@@ -745,12 +755,24 @@ def lqr_rrt_star(
         goal_dist: Distance [m] at which an LQR roll-out stops.
         riccati: ``"matrix"`` (true Riccati solution) or ``"upstream"``
             (upstream's element-wise iteration); see ``lqr_planner``.
-        stay_in_bounds: ``True`` rejects every edge that leaves ``bounds``;
-            ``False`` is upstream's behaviour, where ``bounds`` only limits
-            the samples and curves may swing outside it.
+        stay_in_bounds: ``True`` rejects every edge that leaves ``bounds``
+            (a sample whose collision-free curve from the nearest node
+            leaves it is joined from one of the next-nearest nodes when
+            that curve stays inside); ``False`` is upstream's behaviour,
+            where ``bounds`` only limits the samples and curves may swing
+            outside it.
+        variant: ``"checked"`` tests every edge and the hop onto the goal
+            along their whole length and keeps the tree connected when it
+            rewires. ``"upstream"`` grows upstream's tree instead (edges
+            tested at their sample points only, unchecked goal hop,
+            upstream's rewire that moves the rewired node); its path is
+            returned only if an exact check finds it collision-free,
+            otherwise ``found`` is ``False``. For comparison with upstream.
         seed: Seed of the random generator; ``None`` is non-deterministic.
     """
     _check_lqr_args(dt, max_time, goal_dist, riccati)
+    if variant not in ("checked", "upstream"):
+        raise ValueError('variant must be "checked" or "upstream"')
     _check_curve_args(1.0, 1.0, max_iter, goal_sample_rate, connect_circle_dist,
                       goal_xy_tolerance)
     if not 0 < step_size <= 1:
@@ -769,10 +791,14 @@ def lqr_rrt_star(
         rng=np.random.default_rng(seed), max_iter=max_iter, goal_sample_rate=goal_sample_rate,
         star=True, connect_circle_dist=connect_circle_dist,
         search_until_max_iter=search_until_max_iter, goal_xy_th=goal_xy_tolerance,
-        confine=stay_in_bounds)
+        confine=stay_in_bounds, upstream_near=variant == "upstream",
+        upstream_tree=variant == "upstream")
     if node is None:
         return _fail(f"no path found within {iterations} iterations", iterations)
     path, _, _ = _steer_rrt.simplify(*tree.course(node), start_pose, goal_pose)
+    if variant == "upstream" and not _collision.path_free(path, centres, radii):
+        return _fail("upstream's path crosses an obstacle between its sample points",
+                     iterations)
     return _ok(path, iterations)
 
 
@@ -788,6 +814,7 @@ def batch_informed_rrt_star(
     batch_size: int = 200,
     connect_radius: float = 2.0,
     robot_radius: float = 0.0,
+    variant: str = "bit_star",
     seed: int | None = None,
     smooth: bool = False,
     smooth_iterations: int = 1000,
@@ -796,7 +823,9 @@ def batch_informed_rrt_star(
     geometric graph, focused on the informed ellipse once a path exists.
 
     Always spends the full ``max_iter`` budget (one graph edge per
-    iteration).
+    iteration). With the default ``variant`` the path keeps improving with
+    the budget: for a fixed seed its length never increases with
+    ``max_iter``.
 
     Args:
         start: ``[x, y]`` start position [m].
@@ -804,14 +833,19 @@ def batch_informed_rrt_star(
         obstacles: ``[[x, y, radius], ...]`` circular obstacles [m].
         bounds: ``[min_x, min_y, max_x, max_y]`` sampling area [m]; the path
             stays inside it, so start and goal must be inside too.
-        max_iter: Number of edges taken from the queue. Upstream's default
-            (80) rarely reaches a goal more than ~8 m away; use a few
-            hundred.
-        batch_size: Samples in the first batch and in every batch after a
-            path is found; batches in between have half as many.
+        max_iter: Number of edges added to the tree (or rewired). Upstream's
+            default (80) is about what the first path costs on a 9 m query;
+            use a few hundred for a short one.
+        batch_size: Samples per batch (``"upstream"``: batches between the
+            first one and the first path have half as many).
         connect_radius: Maximum length [m] of a graph edge. Samples further
             than this from every tree vertex are unreachable in that batch.
         robot_radius: Robot body radius [m], added to every obstacle radius.
+        variant: ``"bit_star"`` is BIT* as published (Gammell et al. 2015):
+            best-first edge queue, rewiring, pruning, goal reconnected
+            whenever a cheaper route appears. ``"upstream"`` reproduces
+            upstream's simplified version, which never rewires or reconnects
+            the goal: its first path is final.
         seed: Seed of the random generator; ``None`` is non-deterministic.
         smooth: Apply random shortcut smoothing to the path found.
         smooth_iterations: Number of shortcut attempts when ``smooth``.
@@ -824,9 +858,11 @@ def batch_informed_rrt_star(
         raise ValueError("connect_radius must be > 0")
     if smooth_iterations < 0:
         raise ValueError("smooth_iterations must be >= 0")
+    if variant not in ("bit_star", "upstream"):
+        raise ValueError('variant must be "bit_star" or "upstream"')
     return _plan_tree(_bit_star.bit_star, start, goal, obstacles, bounds, robot_radius, seed,
                       smooth, smooth_iterations, max_iter=max_iter, batch_size=batch_size,
-                      connect_radius=connect_radius)
+                      connect_radius=connect_radius, variant=variant)
 
 
 def _tracked_fail(reason: str, iterations: int = 0) -> TrackedPath:
@@ -856,6 +892,7 @@ def closed_loop_rrt_star(
     dt: float = 0.05,
     yaw_check: str = "wrapped",
     stay_in_bounds: bool = True,
+    candidates: str = "all",
     seed: int | None = None,
 ) -> TrackedPath:
     """Closed-loop RRT*: plan with Reeds-Shepp RRT*, then drive every
@@ -886,12 +923,23 @@ def closed_loop_rrt_star(
         yaw_check: ``"wrapped"`` compares headings modulo 2 pi;
             ``"upstream"`` reproduces upstream's unwrapped differences (goal
             test and forward/reverse detection).
-        stay_in_bounds: ``True`` rejects every edge that leaves ``bounds``;
-            ``False`` is upstream's behaviour, where ``bounds`` only limits
-            the samples and curves may swing outside it.
+        stay_in_bounds: ``True`` rejects every edge that leaves ``bounds``
+            (a sample whose collision-free curve from the nearest node
+            leaves it is joined from one of the next-nearest nodes when
+            that curve stays inside); ``False`` is upstream's behaviour,
+            where ``bounds`` only limits the samples and curves may swing
+            outside it.
+        candidates: Which planned paths are driven. ``"all"``: one per tree
+            node with a collision-free Reeds-Shepp curve onto the goal (its
+            cheapest route from the start, then that curve). ``"upstream"``:
+            upstream's set, in which a quirk of its near-node search keeps
+            all but the first goal node on the route they were created
+            with — a subset of ``"all"``, reproduced for comparison.
         seed: Seed of the random generator; ``None`` is non-deterministic.
     """
     _check_curve_args(curvature, step_size, max_iter, 0, connect_circle_dist)
+    if candidates not in ("all", "upstream"):
+        raise ValueError('candidates must be "all" or "upstream"')
     if not target_speed > 0 or not wheelbase > 0 or not max_accel > 0 or not dt > 0:
         raise ValueError("target_speed, wheelbase, max_accel and dt must be > 0")
     if not 0 < max_steer < math.pi / 2:
@@ -909,13 +957,17 @@ def closed_loop_rrt_star(
         start, goal, centres, radii, bounds, _steer_rrt.ReedsSheppSteer(curvature, step_size),
         rng=np.random.default_rng(seed), max_iter=max_iter, goal_sample_rate=None, star=True,
         try_goal=True, connect_circle_dist=connect_circle_dist, wrap_yaw=wrap_yaw,
-        confine=stay_in_bounds)
-    candidates = tree.goal_indices(_closed_loop.XY_TH, _closed_loop.YAW_TH)
-    if not candidates:
+        confine=stay_in_bounds, upstream_near=candidates == "upstream")
+    courses = [(i, None) for i in tree.goal_indices(_closed_loop.XY_TH, _closed_loop.YAW_TH)]
+    if candidates == "all":
+        # Every goal node made by try_goal now sits on the cheapest route;
+        # drive each connection onto the goal that was found instead.
+        courses = tree.goal_links + [c for c in courses if c[0] not in tree.goal_link_nodes]
+    if not courses:
         return _tracked_fail(f"no path found within {iterations} iterations", iterations)
     best, best_time, why = None, math.inf, "no candidate path"
-    for node in candidates:
-        xy, yaw, dirs = tree.course(node)
+    for node, tail in courses:
+        xy, yaw, dirs = tree.course(node, tail)
         if len(xy) < 3:
             why = "start is already at the goal"
             continue
@@ -931,7 +983,7 @@ def closed_loop_rrt_star(
             best = (series, xy, yaw, dirs)
     if best is None:
         return _tracked_fail(
-            f"none of {len(candidates)} planned paths could be tracked ({why})", iterations)
+            f"none of {len(courses)} planned paths could be tracked ({why})", iterations)
     series, xy, yaw, dirs = best
     reference, _, _ = _steer_rrt.simplify(xy, yaw, dirs, start, goal)
     path = [[float(x), float(y)] for x, y in zip(series["x"], series["y"], strict=True)]

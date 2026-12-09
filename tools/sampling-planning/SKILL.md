@@ -106,7 +106,8 @@ out = ctx.tool("sampling-planning.lqr_planner", start=[0.0, 0.0], goal=[6.0, 7.0
   (`search_until_max_iter=True` to keep refining). `informed_rrt_star` when
   path length matters most and iterations are affordable.
 - `rrt(sampler="sobol")` for even, nearly seed-independent coverage.
-  `batch_informed_rrt_star` (BIT*) for a first path in few collision checks.
+  `batch_informed_rrt_star` (BIT*) for a near-optimal path in few collision
+  checks; its path only gets shorter as `max_iter` grows.
 - A car-like robot must go from one pose to another: `rrt_star_dubins`
   (forward only; `rrt_dubins` is faster and longer), `rrt_star_reeds_shepp`
   (may reverse — parking, tight spots), `closed_loop_rrt_star` when the
@@ -180,10 +181,19 @@ out = ctx.tool("sampling-planning.lqr_planner", start=[0.0, 0.0], goal=[6.0, 7.0
   (`search_until_max_iter=True`, as upstream) and cost O(n²) curve
   evaluations: 200 iterations take ~0.3 s (Dubins) to ~3 s (Reeds-Shepp).
 - **`stay_in_bounds=True` rejects curves that leave `bounds`** (upstream
-  only samples inside it), so tight bounds lower the success rate: leave a
-  turning radius of margin around start and goal, or pass
-  `stay_in_bounds=False` for upstream's behaviour — with it and the same
-  random draws the Dubins / Reeds-Shepp planners return upstream's path.
+  only samples inside it). A sample whose collision-free curve from the
+  nearest node swings outside is joined from one of the 10 nearest nodes
+  instead when that curve stays inside, which recovers most of what the
+  bounds test costs. Measured on upstream's Dubins demo (2 m of margin
+  around the start, turning radius 1 m): `rrt_dubins`, 100 iterations, 200
+  seeds — 195 solved (175 if such samples are simply dropped, 198 with
+  `stay_in_bounds=False`); `rrt_star_dubins`, 60 iterations, 100 seeds — 90
+  (74 dropped, 97 unbounded); `rrt_star_reeds_shepp` loses nothing. The rest
+  is inherent: about 6 samples in 100 are poses no tree node can reach
+  without leaving the box. Leave a turning radius of margin around start
+  and goal. `stay_in_bounds=False` is upstream's behaviour — with it and the
+  same random draws the Dubins / Reeds-Shepp planners return upstream's
+  path — and the returned path may then leave `bounds`.
 - **`yaw_check="upstream"` reproduces an upstream bug**: headings are
   compared without wrapping, so a goal yaw of pi (or outside [-pi, pi)) is
   never reached. The default wraps. `rrt_star_reeds_shepp` has no goal bias;
@@ -196,6 +206,17 @@ out = ctx.tool("sampling-planning.lqr_planner", start=[0.0, 0.0], goal=[6.0, 7.0
   `curvature=1.0`, so the roll-out cuts corners; some seeds fail with
   "none of N planned paths could be tracked". Upstream always starts the
   simulated car at the origin; here it starts at `start`.
+- **`closed_loop_rrt_star(candidates=...)`**: the default `"all"` drives one
+  planned path per tree node that has a collision-free Reeds-Shepp curve
+  onto the goal and keeps the fastest. `"upstream"` drives upstream's set:
+  its near-node search (`dist_list.index`) only ever sees the first of
+  several nodes at the same distance, so of the nodes sitting on the goal
+  pose only the first is rewired onto cheaper routes and the others keep
+  the route they were created with. That accident is where upstream's
+  alternatives come from; a correctly rewired RRT* alone would leave a
+  single route (and fail when it cannot be tracked). `"upstream"` matches
+  upstream's travel time on all 8 seeds compared; `"all"` is a superset —
+  never slower on 30 seeds, faster on 6 (demo seed 4: 14.9 s vs 17.25 s).
 - **`riccati="upstream"` reproduces an upstream bug** in `lqr_planner` /
   `lqr_rrt_star`: upstream iterates the Riccati equation with element-wise
   products (gain [0, 0.05]); the default uses the true solution (gain
@@ -205,10 +226,28 @@ out = ctx.tool("sampling-planning.lqr_planner", start=[0.0, 0.0], goal=[6.0, 7.0
   `bounds`. `lqr_rrt_star` nodes within `goal_xy_tolerance` are joined to
   the goal by a straight, collision-checked hop; its `step_size` is a
   fraction of a stride, not metres.
-- **`batch_informed_rrt_star` keeps upstream's simplified BIT***: it never
-  re-connects the goal, so the first path found is final (occasionally a
-  long detour — pass `smooth=True` or try another seed) and iterations
-  beyond the first solution add nothing; upstream's default `max_iter=80`
-  leaves ~15 % of seeds unsolved on its own demo. Vertices snap to a 1 cm
-  lattice and edges are at most `connect_radius` long. With the same random
-  draws it returns upstream's path.
+- **`lqr_rrt_star(variant="upstream")` is for comparison only.** Upstream
+  tests an LQR edge at 5 points per stride (strides are metres long), never
+  tests the hop onto the goal, and its rewire moves the rewired node to
+  where the new roll-out stopped, leaving its children's paths starting at
+  the old position. `"upstream"` grows exactly that tree: with
+  `riccati="upstream"`, `stay_in_bounds=False` and the same random draws it
+  has upstream's path length to 12 digits (18 seeds, 2 scenes). Three of
+  the 14 paths upstream returned there cut through an obstacle between
+  samples; the tool then returns `found=False` and says so. The default
+  `"checked"` tests whole segments and keeps the tree connected, so it
+  grows a different tree and agrees with upstream only in length range.
+- **`batch_informed_rrt_star` is BIT* as published by default**
+  (`variant="bit_star"`: best-first edge queue, rewiring, pruning, goal
+  reconnection, fixed `connect_radius`). For a fixed seed its length never
+  increases with `max_iter`, and it always spends the whole budget.
+  `variant="upstream"` is upstream's simplified version: it expands
+  vertices against the worst queued edge, never queues a rewiring edge and
+  never reconnects the goal, so its first path is final (demo seed 4: a
+  31 m detour for a 9 m query, whatever the budget) — with the same random
+  draws it returns upstream's path. On upstream's demo over 100 seeds:
+  80 iterations (the default, upstream's) solve 88 (upstream variant 85);
+  160 solve 99 with mean length 9.54 m (upstream variant: 90, 12.27 m);
+  320 solve all, mean 9.26 m (straight line 8.94 m). Use a few hundred
+  iterations. Edges are at most `connect_radius` long; the upstream
+  variant also snaps vertices to a 1 cm lattice.
