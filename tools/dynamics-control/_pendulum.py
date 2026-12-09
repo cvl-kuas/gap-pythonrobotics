@@ -137,19 +137,29 @@ class MpcProblem:
         return True, "ok", np.asarray(self.x.value).T, np.asarray(self.u.value)[0]
 
 
-def simulate(controller, x0, a, b, q, r, sim_time, dt, horizon, riccati, max_force, max_angle):
-    """Upstream ``main`` loop. Returns ``(ok, reason, times, states, inputs)``."""
+def simulate(controller, x0, a, b, q, r, sim_time, dt, horizon, riccati, max_force, max_angle,
+             time_loop="exact"):
+    """Upstream ``main`` loop. Returns ``(ok, reason, times, states, inputs)``.
+
+    ``time_loop="upstream"`` steps ``while sim_time > time`` with ``time += dt``
+    accumulated in floating point, which takes one step too many whenever the
+    sum falls just short of ``sim_time`` (51 steps for 5 s at 0.1 s). The
+    default takes ``ceil(sim_time / dt)`` steps and stamps them ``k * dt``.
+    """
     if controller not in ("lqr", "mpc"):
         raise ValueError('controller must be "lqr" or "mpc"')
     if not (math.isfinite(sim_time) and sim_time > 0):
         raise ValueError("sim_time must be > 0")
+    if time_loop not in ("exact", "upstream"):
+        raise ValueError('time_loop must be "exact" or "upstream"')
+    steps = max(1, math.ceil(sim_time / dt - 1e-9))
     gain = lqr_gain(a, b, q, r, riccati) if controller == "lqr" else None
     mpc = MpcProblem(a, b, q, r, horizon, max_force, max_angle) if controller == "mpc" else None
     x = x0.copy()
     time = 0.0
     times, states, inputs = [0.0], [x.copy()], []
-    while sim_time > time:
-        time += dt
+    while (sim_time > time) if time_loop == "upstream" else (len(inputs) < steps):
+        time = time + dt if time_loop == "upstream" else (len(inputs) + 1) * dt
         if controller == "lqr":
             u = float((-gain @ x)[0])
         else:

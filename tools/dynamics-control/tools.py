@@ -56,7 +56,7 @@ class QuinticTrajectory(TypedDict):
 
 
 class QuadrotorControl(TypedDict):
-    thrust: float  # total thrust along the body z axis [N]
+    thrust: float  # total thrust along the body z axis [N], compensated for the current tilt
     torques: list[float]  # [roll, pitch, yaw] torques [N·m]
     desired_attitude: list[float]  # [roll, pitch, yaw] the torques steer towards [rad]
     angular_acceleration: list[float]  # torques / inertia [rad/s^2]
@@ -66,9 +66,10 @@ class QuadrotorSimulation(TypedDict):
     time: list[float]  # time stamp after each step [s]
     positions: list[list[float]]  # [[x, y, z], ...] after each step [m]
     attitudes: list[list[float]]  # [[roll, pitch, yaw], ...] after each step [rad]
-    reference: list[list[float]]  # [[x, y, z], ...] desired position used at each step [m]
+    reference: list[list[float]]  # [[x, y, z], ...] desired position at the start of each step [m]
     final_position: list[float]  # last position [m]
-    max_tracking_error: float  # largest distance between position and reference [m]
+    max_tracking_error: float  # largest distance from positions[k] to reference[k + 1], its target at that instant [m]
+    max_altitude_error: float  # largest |z| part of that error [m]
 
 
 class RocketLanding(TypedDict):
@@ -200,13 +201,14 @@ def inverted_pendulum_simulate(
     max_force: float | None = None,
     max_angle: float | None = None,
     angle_tolerance: float = 0.01,
+    time_loop: str = "exact",
 ) -> PendulumSimulation:
     """Run the controller against the linear cart-pole model (PythonRobotics' demo loop).
 
     Args:
         controller: ``"lqr"`` or ``"mpc"``.
         initial_state: ``[x, x_dot, theta, theta_dot]`` at ``t = 0``.
-        sim_time: Simulated time [s]; steps are taken while ``t < sim_time``.
+        sim_time: Simulated time [s]; ``ceil(sim_time / dt)`` steps.
         dt: Control and integration period [s].
         bar_length: Pole length [m].
         cart_mass: Cart mass [kg].
@@ -221,6 +223,9 @@ def inverted_pendulum_simulate(
         max_angle: Optional MPC bound on ``|theta|`` [rad].
         angle_tolerance: ``stabilised`` is True when the final ``|theta|``
             [rad] and ``|theta_dot|`` [rad/s] are both below this.
+        time_loop: ``"exact"``, or ``"upstream"`` for PythonRobotics' loop,
+            which accumulates ``t += dt`` in floating point and so takes one
+            step too many for some ``sim_time``/``dt`` (51 for 5 s at 0.1 s).
 
     The plant is the same linear model the controllers use, so the result
     says nothing about large angles.
@@ -231,7 +236,8 @@ def inverted_pendulum_simulate(
         raise ValueError("angle_tolerance must be > 0")
     a, b = _pendulum.model_matrices(bar_length, cart_mass, ball_mass, gravity, dt)
     ok, reason, times, states, inputs = _pendulum.simulate(
-        controller, x0, a, b, q, r_mat, sim_time, dt, horizon, riccati, max_force, max_angle)
+        controller, x0, a, b, q, r_mat, sim_time, dt, horizon, riccati, max_force, max_angle,
+        time_loop)
     final = states[-1]
     stabilised = bool(ok and abs(final[2]) < angle_tolerance and abs(final[3]) < angle_tolerance)
     return {"ok": ok, "time": _floats(times), "states": _floats(states), "inputs": _floats(inputs),
@@ -292,13 +298,18 @@ def quadrotor_control_step(
     mass: float = 0.2,
     gravity: float = 9.81,
     inertia: list[float] = (1.0, 1.0, 1.0),
-    position_gains: list[float] = (0.0, 0.0, 1.0),
-    velocity_gains: list[float] = (0.0, 0.0, 1.0),
-    attitude_gains: list[float] = (25.0, 25.0, 25.0),
-    attitude_rate_gains: list[float] = (0.0, 0.0, 0.0),
+    position_gains: list[float] | None = None,
+    velocity_gains: list[float] | None = None,
+    attitude_gains: list[float] | None = None,
+    attitude_rate_gains: list[float] | None = None,
     formulas: str = "corrected",
 ) -> QuadrotorControl:
     """One step of PythonRobotics' quadrotor trajectory-following controller.
+
+    Thrust is the altitude PD plus feed-forward, divided by
+    ``cos(roll)*cos(pitch)`` of the measured attitude so that its vertical
+    component is what the altitude loop asked for whatever the tilt. The
+    desired roll/pitch point the thrust along the commanded acceleration.
 
     Args:
         position: ``[x, y, z]`` [m], z up.
@@ -308,27 +319,35 @@ def quadrotor_control_step(
         desired_velocity: Trajectory velocity [m/s].
         desired_acceleration: Trajectory acceleration [m/s^2] (feed-forward).
         desired_yaw: Heading to hold [rad].
-        angular_velocity: ``[roll, pitch, yaw]`` rates [rad/s]; only used
-            with ``attitude_rate_gains``.
+        angular_velocity: ``[roll, pitch, yaw]`` rates [rad/s], damped by
+            ``attitude_rate_gains``.
         mass: Vehicle mass [kg].
         gravity: Gravitational acceleration [m/s^2].
         inertia: ``[Ixx, Iyy, Izz]`` [kg·m^2]; only scales
             ``angular_acceleration``.
-        position_gains: ``[kp_x, kp_y, kp_z]``. PythonRobotics uses only
-            ``kp_z``; x and y default to 0 (pure feed-forward).
-        velocity_gains: ``[kd_x, kd_y, kd_z]``, likewise.
-        attitude_gains: ``[kp_roll, kp_pitch, kp_yaw]``.
-        attitude_rate_gains: ``[kd_roll, kd_pitch, kd_yaw]`` damping;
-            PythonRobotics has none (0).
+        position_gains: ``[kp_x, kp_y, kp_z]`` [1/s^2]. ``None``:
+            ``[4, 4, 1]``, or ``[0, 0, 1]`` with ``formulas="upstream"``
+            (PythonRobotics never applies its x/y gains).
+        velocity_gains: ``[kd_x, kd_y, kd_z]`` [1/s]. ``None``: ``[4, 4, 1]``,
+            or ``[0, 0, 1]`` with ``formulas="upstream"``.
+        attitude_gains: ``[kp_roll, kp_pitch, kp_yaw]``. ``None``:
+            ``[25, 25, 25]``.
+        attitude_rate_gains: ``[kd_roll, kd_pitch, kd_yaw]`` damping.
+            ``None``: ``[7, 7, 7]``, or zeros with ``formulas="upstream"``
+            (PythonRobotics has none).
         formulas: ``"corrected"``, or ``"upstream"`` for PythonRobotics'
-            desired-pitch formula, which has the wrong sign on the
-            ``sin(yaw)`` term (same result when ``desired_yaw`` is 0).
+            control law: thrust not compensated for tilt, small-angle desired
+            roll/pitch with the wrong sign on the pitch's ``sin(yaw)`` term,
+            and its gains (x/y open loop, no attitude damping) wherever a
+            gain argument is ``None``.
     """
     upstream = _quadrotor.check_formulas(formulas)
     _quadrotor.check_positive(mass=mass, gravity=gravity)
     if not math.isfinite(desired_yaw):
         raise ValueError("desired_yaw must be finite")
     inertia_v = _quadrotor.vec3(inertia, "inertia", positive=True)
+    gains = _quadrotor.resolve_gains(formulas, position_gains, velocity_gains, attitude_gains,
+                                     attitude_rate_gains)
     thrust, torques, desired = _quadrotor.control(
         _quadrotor.vec3(position, "position"), _quadrotor.vec3(velocity, "velocity"),
         _quadrotor.vec3(attitude, "attitude"),
@@ -336,10 +355,7 @@ def quadrotor_control_step(
         _quadrotor.vec3(desired_position, "desired_position"),
         _quadrotor.vec3(desired_velocity, "desired_velocity"),
         _quadrotor.vec3(desired_acceleration, "desired_acceleration"), float(desired_yaw),
-        mass, gravity, _quadrotor.vec3(position_gains, "position_gains"),
-        _quadrotor.vec3(velocity_gains, "velocity_gains"),
-        _quadrotor.vec3(attitude_gains, "attitude_gains"),
-        _quadrotor.vec3(attitude_rate_gains, "attitude_rate_gains"), upstream)
+        mass, gravity, *gains, upstream)
     return {"thrust": thrust, "torques": _floats(torques), "desired_attitude": _floats(desired),
             "angular_acceleration": _floats(torques / inertia_v)}
 
@@ -356,10 +372,11 @@ def quadrotor_simulate(
     gravity: float = 9.81,
     inertia: list[float] = (1.0, 1.0, 1.0),
     desired_yaw: float = 0.0,
-    position_gains: list[float] = (0.0, 0.0, 1.0),
-    velocity_gains: list[float] = (0.0, 0.0, 1.0),
-    attitude_gains: list[float] = (25.0, 25.0, 25.0),
-    attitude_rate_gains: list[float] = (0.0, 0.0, 0.0),
+    position_gains: list[float] | None = None,
+    velocity_gains: list[float] | None = None,
+    attitude_gains: list[float] | None = None,
+    attitude_rate_gains: list[float] | None = None,
+    initial_attitude: list[float] = (0.0, 0.0, 0.0),
     formulas: str = "corrected",
 ) -> QuadrotorSimulation:
     """PythonRobotics' quadrotor demo: rest-to-rest quintics between waypoints, tracked in closed loop.
@@ -374,13 +391,17 @@ def quadrotor_simulate(
         gravity: Gravitational acceleration [m/s^2].
         inertia: ``[Ixx, Iyy, Izz]`` [kg·m^2].
         desired_yaw: Heading to hold [rad].
-        position_gains: ``[kp_x, kp_y, kp_z]`` as for
+        position_gains: ``[kp_x, kp_y, kp_z]``; ``None`` as for
             ``dynamics-control.quadrotor_control_step``.
-        velocity_gains: ``[kd_x, kd_y, kd_z]``.
-        attitude_gains: ``[kp_roll, kp_pitch, kp_yaw]``.
-        attitude_rate_gains: ``[kd_roll, kd_pitch, kd_yaw]``.
-        formulas: ``"corrected"``, or ``"upstream"`` to keep PythonRobotics'
-            pitch-sign and rotation-matrix errors (see Gotchas).
+        velocity_gains: ``[kd_x, kd_y, kd_z]``, likewise.
+        attitude_gains: ``[kp_roll, kp_pitch, kp_yaw]``, likewise.
+        attitude_rate_gains: ``[kd_roll, kd_pitch, kd_yaw]``, likewise.
+        initial_attitude: ``[roll, pitch, yaw]`` at the start [rad]
+            (PythonRobotics: level), e.g. to see a tilt disturbance rejected.
+        formulas: ``"corrected"``, or ``"upstream"`` for PythonRobotics'
+            control law and gains (see
+            ``dynamics-control.quadrotor_control_step``) and its rotation
+            matrix, whose vertical thrust component ignores roll.
 
     Each segment runs while ``t <= segment_time``, so it takes one step more
     than ``segment_time / dt``, as upstream.
@@ -388,17 +409,20 @@ def quadrotor_simulate(
     upstream = _quadrotor.check_formulas(formulas)
     if not math.isfinite(desired_yaw):
         raise ValueError("desired_yaw must be finite")
+    gains = _quadrotor.resolve_gains(formulas, position_gains, velocity_gains, attitude_gains,
+                                     attitude_rate_gains)
     times, positions, attitudes, references = _quadrotor.simulate(
         waypoints, segment_time, dt, laps, mass, gravity,
         _quadrotor.vec3(inertia, "inertia", positive=True), float(desired_yaw),
-        _quadrotor.vec3(position_gains, "position_gains"),
-        _quadrotor.vec3(velocity_gains, "velocity_gains"),
-        _quadrotor.vec3(attitude_gains, "attitude_gains"),
-        _quadrotor.vec3(attitude_rate_gains, "attitude_rate_gains"), upstream)
-    error = np.linalg.norm(np.asarray(positions) - np.asarray(references), axis=1)
+        *gains, upstream, initial_attitude)
+    # positions[k] is the state after step k, reference[k] the target at its start:
+    # compare each position with the next target (the first waypoint after the last step).
+    target = np.vstack([np.asarray(references)[1:], np.asarray(waypoints, dtype=float)[:1]])
+    error = np.linalg.norm(np.asarray(positions) - target, axis=1)
     return {"time": _floats(times), "positions": _floats(positions),
             "attitudes": _floats(attitudes), "reference": _floats(references),
-            "final_position": _floats(positions[-1]), "max_tracking_error": float(error.max())}
+            "final_position": _floats(positions[-1]), "max_tracking_error": float(error.max()),
+            "max_altitude_error": float(np.abs(np.asarray(positions)[:, 2] - target[:, 2]).max())}
 
 
 @tool(name="dynamics-control.rocket_landing",
@@ -529,6 +553,7 @@ def bipedal_planner(
     sample_every: int = 10,
     initial_foot: list[float] = (0.0, 0.0),
     walk_primitive: str = "corrected",
+    com_integration: str = "analytic",
 ) -> BipedalPlan:
     """Kajita's LIPM walking pattern with footstep modification.
 
@@ -544,12 +569,17 @@ def bipedal_planner(
         a: Weight on the CoM position error at the end of a step.
         b: Weight on the CoM velocity error at the end of a step.
         gravity: Gravitational acceleration [m/s^2].
-        time_split: Euler sub-steps per support period.
+        time_split: Sub-steps per support period (the CoM sampling grid, and
+            the Euler step of ``com_integration="upstream"``).
         sample_every: Keep one CoM sample every this many sub-steps.
         initial_foot: ``[x, y]`` of the first support foot [m].
         walk_primitive: ``"corrected"``, or ``"upstream"`` for
             PythonRobotics' terminal velocity, which is rotated by the
             heading twice (same result while every heading is 0).
+        com_integration: ``"analytic"`` for the exact pendulum solution over
+            each support phase, or ``"upstream"`` for PythonRobotics'
+            explicit Euler, which drifts from it (millimetres to centimetres
+            at ``time_split=100``).
 
     ``modified_footsteps[i]`` is where the foot is actually placed for
     support phase ``i``; the CoM trajectory covers ``len(footsteps)``
@@ -557,7 +587,7 @@ def bipedal_planner(
     """
     times, com, final, reference, modified = _bipedal.walk(
         footsteps, com_state, z_c, t_sup, a, b, gravity, time_split, sample_every,
-        initial_foot, walk_primitive)
+        initial_foot, walk_primitive, com_integration)
     return {"com_trajectory": _floats(com), "time": _floats(times),
             "final_com_state": _floats(final), "reference_footsteps": _floats(reference),
             "modified_footsteps": _floats(modified)}

@@ -55,6 +55,9 @@ UPSTREAM_QUAD_POSES = {
     407: [-4.858627341759194, -4.915203301712025, 5.002165678689301, -0.02478822335604388,
           0.0002472887818387101, 0.0],
 }
+#: ... lowest z of the 408 poses of that run (reference altitude 5 m) and its step
+UPSTREAM_QUAD_MIN_Z = 4.738631108948339
+UPSTREAM_QUAD_MIN_Z_STEP = 148
 
 FOOTSTEPS = [[0.0, 0.2, 0.0], [0.3, 0.2, 0.0], [0.3, 0.2, 0.2], [0.3, 0.2, 0.2], [0.0, 0.2, 0.2]]
 #: BipedalPlanner().walk() on FOOTSTEPS: com_trajectory[0], [25], [-1] (50 samples)
@@ -156,8 +159,8 @@ def test_pendulum_lqr_default_is_the_converged_riccati_gain(call):
 
 
 @pytest.mark.parametrize(("kwargs", "final"), [
-    (dict(controller="lqr", riccati="upstream"), UPSTREAM_LQR_FINAL),
-    (dict(controller="mpc"), UPSTREAM_MPC_FINAL),
+    (dict(controller="lqr", riccati="upstream", time_loop="upstream"), UPSTREAM_LQR_FINAL),
+    (dict(controller="mpc", time_loop="upstream"), UPSTREAM_MPC_FINAL),
 ])
 def test_pendulum_simulation_matches_upstream(call, kwargs, final):
     out = call("inverted_pendulum_simulate", **kwargs)
@@ -166,6 +169,19 @@ def test_pendulum_simulation_matches_upstream(call, kwargs, final):
     assert out["states"][0] == X0 and out["time"][0] == 0.0
     assert out["final_state"] == out["states"][-1]
     assert out["final_state"] == pytest.approx(final, rel=1e-6, abs=1e-9)
+
+
+@pytest.mark.parametrize(("sim_time", "dt", "steps"), [(5.0, 0.1, 50), (0.3, 0.1, 3),
+                                                      (1.0, 0.3, 4), (2.0, 0.01, 200)])
+def test_pendulum_simulation_takes_the_steps_asked_for(call, sim_time, dt, steps):
+    out = call("inverted_pendulum_simulate", sim_time=sim_time, dt=dt)
+    assert len(out["inputs"]) == steps and len(out["states"]) == len(out["time"]) == steps + 1
+    assert out["time"] == pytest.approx([k * dt for k in range(steps + 1)], abs=1e-12)
+    # PythonRobotics' accumulated `time += dt` loop runs the same steps, plus one whenever
+    # the float sum falls short of sim_time (5 s at 0.1 s: 51, measured upstream).
+    up = call("inverted_pendulum_simulate", sim_time=sim_time, dt=dt, time_loop="upstream")
+    assert len(up["inputs"]) == (51 if (sim_time, dt) == (5.0, 0.1) else steps)
+    assert up["states"][:steps + 1] == out["states"]
 
 
 @pytest.mark.parametrize("controller", ["lqr", "mpc"])
@@ -252,23 +268,98 @@ def test_quadrotor_simulation_upstream_mode_matches_upstream(call):
     assert out["final_position"] == pytest.approx(UPSTREAM_QUAD_POSES[407][:3], abs=1e-9)
 
 
-def test_quadrotor_simulation_follows_the_loop(call):
-    loose = call("quadrotor_simulate", waypoints=WAYPOINTS)
-    assert loose["time"][-1] == pytest.approx(40.8)
-    assert loose["reference"][0] == pytest.approx(WAYPOINTS[0])
-    # Two laps end back at the first waypoint; upstream's open-loop x/y tracking is loose ...
-    assert math.dist(loose["final_position"], WAYPOINTS[0]) < 0.5
-    assert 0.5 < loose["max_tracking_error"] < 1.5
-    assert np.abs(np.array(loose["attitudes"])[:, :2]).max() < 0.5
-    # ... and the corrected rotation matrix exposes the height lost while tilted.
-    upstream = call("quadrotor_simulate", waypoints=WAYPOINTS, formulas="upstream")
-    z, z_up = np.array(loose["positions"])[:, 2], np.array(upstream["positions"])[:, 2]
-    assert z[-1] < z_up[-1] - 0.1 and z.mean() < z_up.mean() - 0.05
-    # Position feedback and attitude damping (zero upstream) tighten the tracking.
-    tight = call("quadrotor_simulate", waypoints=WAYPOINTS, position_gains=[1.0, 1.0, 1.0],
-                 velocity_gains=[2.0, 2.0, 1.0], attitude_rate_gains=[10.0, 10.0, 10.0])
-    assert tight["max_tracking_error"] < loose["max_tracking_error"]
-    assert math.dist(tight["final_position"][:2], WAYPOINTS[0][:2]) < 0.05
+def _tracking(out, first_waypoint):
+    """Max and RMS of |z| and of the horizontal distance to the time-aligned reference."""
+    target = np.vstack([np.array(out["reference"])[1:], [first_waypoint]])
+    error = np.array(out["positions"]) - target
+    horizontal = np.linalg.norm(error[:, :2], axis=1)
+    return (float(np.abs(error[:, 2]).max()), float(np.sqrt((error[:, 2] ** 2).mean())),
+            float(horizontal.max()), float(np.sqrt((horizontal ** 2).mean())))
+
+
+def test_quadrotor_upstream_mode_sags_as_upstream_does(call):
+    out = call("quadrotor_simulate", waypoints=WAYPOINTS, formulas="upstream")
+    z = np.array(out["positions"])[:, 2]
+    assert z.min() == pytest.approx(UPSTREAM_QUAD_MIN_Z, abs=1e-9)
+    assert int(z.argmin()) == UPSTREAM_QUAD_MIN_Z_STEP
+    assert out["max_altitude_error"] == pytest.approx(5.0 - UPSTREAM_QUAD_MIN_Z, abs=1e-9)
+    # Explicit upstream gains change nothing: they are what the mode already uses.
+    explicit = call("quadrotor_simulate", waypoints=WAYPOINTS, formulas="upstream",
+                    position_gains=[0.0, 0.0, 1.0], velocity_gains=[0.0, 0.0, 1.0],
+                    attitude_gains=[25.0] * 3, attitude_rate_gains=[0.0] * 3)
+    assert explicit == out
+
+
+def test_quadrotor_holds_altitude_on_the_demo_loop(call):
+    out = call("quadrotor_simulate", waypoints=WAYPOINTS)
+    # 50 steps per 5 s segment (upstream's `t <= T` loop takes 51: 408 poses, see above).
+    assert len(out["time"]) == 400 and out["time"][-1] == pytest.approx(40.0)
+    assert out["reference"][50] == pytest.approx(WAYPOINTS[1], abs=1e-12)
+    assert out["reference"][0] == pytest.approx(WAYPOINTS[0])
+    z_max, z_rms, xy_max, xy_rms = _tracking(out, WAYPOINTS[0])
+    # Tilt-compensated thrust: the level loop is flown level (upstream sags 0.26 m) ...
+    assert z_max < 1e-9 and z_rms < 1e-9
+    assert out["max_altitude_error"] == pytest.approx(z_max, abs=1e-12)
+    # ... while really tilting, and the closed x/y loop stays within 0.15 m at 3.75 m/s.
+    assert 0.2 < np.abs(np.array(out["attitudes"])[:, :2]).max() < 0.4
+    assert xy_max < 0.15 and xy_rms < 0.1
+    assert out["max_tracking_error"] == pytest.approx(xy_max, abs=1e-9)
+    assert math.dist(out["final_position"], WAYPOINTS[0]) < 0.15
+    # Neither axis is worse than PythonRobotics' own loop.
+    up = _tracking(call("quadrotor_simulate", waypoints=WAYPOINTS, formulas="upstream"),
+                   WAYPOINTS[0])
+    assert up[0] > 0.26 and up[1] > 0.1 and up[2] > 0.5 and up[3] > 0.25
+    # The altitude fix does not depend on the new x/y gains: with upstream's gains the
+    # corrected formulas still hold z; x/y stay open loop, as loose as upstream's.
+    loose = _tracking(call("quadrotor_simulate", waypoints=WAYPOINTS,
+                           position_gains=[0.0, 0.0, 1.0], velocity_gains=[0.0, 0.0, 1.0],
+                           attitude_rate_gains=[0.0, 0.0, 0.0]), WAYPOINTS[0])
+    assert loose[0] < 1e-9 and loose[2] < 0.6 and loose[3] < 0.3
+
+
+def test_quadrotor_tracks_a_climbing_loop_with_a_heading(call):
+    waypoints = [[-5.0, -5.0, 5.0], [5.0, -5.0, 8.0], [5.0, 5.0, 3.0], [-5.0, 5.0, 6.0]]
+    out = call("quadrotor_simulate", waypoints=waypoints, desired_yaw=0.7)
+    z_max, _, xy_max, _ = _tracking(out, waypoints[0])
+    assert z_max < 0.06 and xy_max < 0.16      # z: v_z * dt / 2 of semi-implicit Euler
+    assert out["attitudes"][-1][2] == pytest.approx(0.7, abs=1e-3)
+    fine = call("quadrotor_simulate", waypoints=waypoints, desired_yaw=0.7, dt=0.01, laps=1)
+    assert _tracking(fine, waypoints[0])[0] < 0.006
+    # PythonRobotics' law (wrong pitch sign, open loop, undamped yaw) flies away.
+    up = call("quadrotor_simulate", waypoints=waypoints, desired_yaw=0.7, formulas="upstream")
+    assert up["max_tracking_error"] > 10.0
+
+
+def test_quadrotor_hover_holds_altitude_after_a_tilt_disturbance(call):
+    hover = [[1.0, -2.0, 5.0], [1.0, -2.0, 5.0]]
+    tilt = [0.4, -0.3, 0.5]
+    out = call("quadrotor_simulate", waypoints=hover, laps=1, initial_attitude=tilt)
+    assert out["attitudes"][0] != pytest.approx([0.0, 0.0, 0.0], abs=0.1)
+    assert np.array(out["positions"])[:, 2] == pytest.approx(5.0, abs=1e-9)
+    assert out["max_altitude_error"] < 1e-9
+    # The tilt throws it sideways; the x/y loop brings it back and levels it.
+    assert 0.1 < out["max_tracking_error"] < 0.4
+    assert out["final_position"] == pytest.approx(hover[0], abs=1e-4)
+    assert out["attitudes"][-1] == pytest.approx([0.0, 0.0, 0.0], abs=1e-4)
+    # PythonRobotics' law drops more than a metre and never comes back.
+    up = call("quadrotor_simulate", waypoints=hover, laps=1, initial_attitude=tilt,
+              formulas="upstream")
+    assert up["max_altitude_error"] > 1.0 and up["max_tracking_error"] > 10.0
+
+
+@pytest.mark.parametrize("attitude", [[0.3, 0.0, 0.0], [0.0, -0.4, 0.0], [0.5, 0.6, -1.2]])
+def test_quadrotor_thrust_is_compensated_for_tilt(call, attitude):
+    args = dict(position=[0.0, 0.0, 2.0], velocity=[0.0, 0.0, 0.0], attitude=attitude,
+                desired_position=[0.0, 0.0, 2.0])
+    out = call("quadrotor_control_step", **args)
+    # Ground truth: the vertical part of the thrust along the tilted body axis is the weight.
+    assert (_zyx(*attitude) @ [0.0, 0.0, out["thrust"]])[2] == pytest.approx(0.2 * 9.81, abs=1e-12)
+    up = call("quadrotor_control_step", formulas="upstream", **args)
+    assert up["thrust"] == pytest.approx(0.2 * 9.81, abs=1e-12)     # short of it by cos*cos
+    assert (_zyx(*attitude) @ [0.0, 0.0, up["thrust"]])[2] < 0.2 * 9.81 * 0.96
+    # Past 60 degrees of tilt the compensation stops growing (thrust at most doubled).
+    steep = call("quadrotor_control_step", **{**args, "attitude": [1.4, 0.0, 0.0]})
+    assert steep["thrust"] == pytest.approx(2 * 0.2 * 9.81)
 
 
 def _zyx(roll, pitch, yaw):
@@ -284,29 +375,50 @@ def test_quadrotor_control_step(call):
                  attitude=[0.0, 0.0, 0.0], desired_position=[1.0, 2.0, 3.0])
     assert hover["thrust"] == pytest.approx(0.2 * 9.81)
     assert hover["torques"] == [0.0, 0.0, 0.0] and hover["desired_attitude"] == [0.0, 0.0, 0.0]
-    # Altitude PD: thrust = m * (g + az + kp * ez + kd * ez_dot).
-    out = call("quadrotor_control_step", position=[0.0, 0.0, 4.0], velocity=[0.0, 0.0, 0.5],
-               attitude=[0.1, -0.2, 0.3], desired_position=[0.0, 0.0, 5.0],
-               desired_acceleration=[0.0, 0.0, 0.4], inertia=[1.0, 2.0, 5.0])
-    assert out["thrust"] == pytest.approx(0.2 * (9.81 + 0.4 + 1.0 - 0.5))
+    # Altitude PD: thrust = m * (g + az + kp * ez + kd * ez_dot) / (cos(roll) * cos(pitch)).
+    args = dict(position=[0.0, 0.0, 4.0], velocity=[0.0, 0.0, 0.5], attitude=[0.1, -0.2, 0.3],
+                desired_position=[0.0, 0.0, 5.0], desired_acceleration=[0.0, 0.0, 0.4],
+                inertia=[1.0, 2.0, 5.0])
+    out = call("quadrotor_control_step", **args)
+    vertical = 0.2 * (9.81 + 0.4 + 1.0 - 0.5)
+    assert out["thrust"] == pytest.approx(vertical / (math.cos(0.1) * math.cos(0.2)))
     assert out["torques"] == pytest.approx([-2.5, 5.0, -7.5])
     assert out["angular_acceleration"] == pytest.approx([-2.5, 2.5, -1.5])
+    up = call("quadrotor_control_step", formulas="upstream", **args)
+    assert up["thrust"] == pytest.approx(vertical)
+    assert up["torques"] == pytest.approx([-2.5, 5.0, -7.5])
+    # Default gains: x/y position (4) and velocity (4) feedback, attitude-rate damping (7).
+    out = call("quadrotor_control_step", position=[0.0, 0.0, 0.0], velocity=[0.1, 0.0, 0.0],
+               attitude=[0.0, 0.0, 0.0], desired_position=[0.5, 0.0, 0.0],
+               angular_velocity=[0.2, 0.0, -0.1])
+    assert out["desired_attitude"] == pytest.approx([0.0, math.atan2(4 * 0.5 - 4 * 0.1, 9.81), 0.0])
+    assert out["torques"] == pytest.approx([-1.4, 25 * out["desired_attitude"][1], 0.7])
+    # PythonRobotics defines such gains but never applies them: upstream mode has none.
+    up = call("quadrotor_control_step", position=[0.0, 0.0, 0.0], velocity=[0.1, 0.0, 0.0],
+              attitude=[0.0, 0.0, 0.0], desired_position=[0.5, 0.0, 0.0],
+              angular_velocity=[0.2, 0.0, -0.1], formulas="upstream")
+    assert up["desired_attitude"] == [0.0, 0.0, 0.0] and up["torques"] == [0.0, 0.0, 0.0]
 
 
 @pytest.mark.parametrize("yaw", [0.0, 0.7, -2.0])
-def test_quadrotor_desired_tilt_produces_the_desired_acceleration(call, yaw):
-    acc = [0.3, -0.2, 0.0]
+@pytest.mark.parametrize("acc", [[0.3, -0.2, 0.0], [4.0, -6.0, 2.0]])
+def test_quadrotor_desired_tilt_produces_the_desired_acceleration(call, yaw, acc):
     args = dict(position=[0.0] * 3, velocity=[0.0] * 3, attitude=[0.0, 0.0, yaw],
                 desired_position=[0.0] * 3, desired_acceleration=acc, desired_yaw=yaw)
     out = call("quadrotor_control_step", **args)
-    # Ground truth: hover thrust tilted to the desired attitude accelerates along `acc`.
-    got = _zyx(*out["desired_attitude"]) @ [0.0, 0.0, 9.81]
-    assert got[:2] == pytest.approx(acc[:2], abs=2e-3)
     assert out["desired_attitude"][2] == yaw
+    # Ground truth: once at the desired attitude, the thrust commanded there (vertical
+    # part g + az) accelerates the vehicle exactly along `acc`, at any tilt and heading.
+    there = call("quadrotor_control_step", **{**args, "attitude": out["desired_attitude"]})
+    got = _zyx(*out["desired_attitude"]) @ [0.0, 0.0, there["thrust"] / 0.2] - [0.0, 0.0, 9.81]
+    assert got == pytest.approx(acc, abs=1e-12)
+    assert there["torques"] == pytest.approx([0.0, 0.0, 0.0], abs=1e-12)
     up = call("quadrotor_control_step", formulas="upstream", **args)
-    wrong = _zyx(*up["desired_attitude"]) @ [0.0, 0.0, 9.81]
-    if yaw == 0.0:
-        assert up == out
+    roll, pitch, _ = up["desired_attitude"]
+    wrong = _zyx(roll, pitch, yaw) @ [0.0, 0.0, up["thrust"] / 0.2] - [0.0, 0.0, 9.81]
+    if yaw == 0.0:  # small-angle only: close for a gentle manoeuvre, far off for a hard one
+        assert np.abs(wrong - acc).max() < (0.01 if acc[0] < 1.0 else 5.0)
+        assert np.abs(wrong - acc).max() > (1e-4 if acc[0] < 1.0 else 1.0)
     else:  # upstream's pitch sign error
         assert np.abs(wrong[:2] - acc[:2]).max() > 0.05
 
@@ -391,7 +503,8 @@ def test_rocket_landing_stops_cleanly(call):
 # --- bipedal planner ------------------------------------------------------------------------
 
 def test_bipedal_upstream_mode_matches_upstream(call):
-    out = call("bipedal_planner", footsteps=FOOTSTEPS, walk_primitive="upstream")
+    out = call("bipedal_planner", footsteps=FOOTSTEPS, walk_primitive="upstream",
+               com_integration="upstream")
     assert len(out["com_trajectory"]) == len(out["time"]) == 50
     for index, com in UPSTREAM_BIPED_COM.items():
         assert out["com_trajectory"][index] == pytest.approx(com, abs=1e-12)
@@ -405,6 +518,37 @@ def test_bipedal_straight_walk_is_the_same_in_both_modes(call):
     steps = [[0.0, 0.2, 0.0], [0.3, 0.2, 0.0], [0.3, 0.2, 0.0], [0.0, 0.2, 0.0]]
     assert call("bipedal_planner", footsteps=steps) == \
         call("bipedal_planner", footsteps=steps, walk_primitive="upstream")
+
+
+def test_bipedal_default_com_is_the_exact_pendulum_solution(call):
+    com0, z_c, t_sup, foot = [0.02, 0.1, 0.01, -0.05], 0.8, 0.8, [0.01, -0.02]
+    tc = math.sqrt(z_c / 9.8)
+
+    def exact(t):  # x'' = (g / z_c) * (x - p), in closed form
+        ch, sh = math.cosh(t / tc), math.sinh(t / tc)
+        return [foot[0] + (com0[0] - foot[0]) * ch + tc * com0[1] * sh,
+                (com0[0] - foot[0]) / tc * sh + com0[1] * ch,
+                foot[1] + (com0[2] - foot[1]) * ch + tc * com0[3] * sh,
+                (com0[2] - foot[1]) / tc * sh + com0[3] * ch]
+
+    args = dict(footsteps=FOOTSTEPS[:1], com_state=com0, initial_foot=foot)
+    out = call("bipedal_planner", **args)
+    assert out["final_com_state"] == pytest.approx(exact(t_sup), abs=1e-12)
+    for t, com in zip(out["time"], out["com_trajectory"], strict=True):
+        assert com == pytest.approx(exact(t)[::2], abs=1e-12)
+    # PythonRobotics' explicit Euler lags it, and converges to it as the step shrinks.
+    gaps = []
+    for time_split in (100, 1000, 10000):
+        euler = call("bipedal_planner", com_integration="upstream", time_split=time_split,
+                     **args)
+        gaps.append(np.abs(np.array(euler["final_com_state"]) - exact(t_sup)).max())
+    assert gaps[0] > 0.01 and gaps[1] < gaps[0] / 5 and gaps[2] < gaps[1] / 5
+    # Same sample times in both modes; over a whole walk the feet land ~1.5 cm apart.
+    walk = call("bipedal_planner", footsteps=FOOTSTEPS)
+    euler = call("bipedal_planner", footsteps=FOOTSTEPS, com_integration="upstream")
+    assert walk["time"] == euler["time"]
+    gap = np.abs(np.array(walk["modified_footsteps"]) - np.array(euler["modified_footsteps"]))
+    assert 0.005 < gap.max() < 0.03
 
 
 def _rotate(points, angle):
@@ -444,7 +588,8 @@ def test_bipedal_walk_is_physically_sensible(call):
     ref, mod = np.array(out["reference_footsteps"]), np.array(out["modified_footsteps"])
     assert len(ref) == len(mod) == len(FOOTSTEPS) + 1
     assert out["time"] == sorted(out["time"]) and out["time"][-1] < 5 * 0.8
-    assert np.all(np.diff(com[:, 0]) > -1e-9)  # the CoM keeps moving forward
+    # The CoM keeps moving forward, until it brakes to a stop on the last (zero) stride.
+    assert np.all(np.diff(com[:40, 0]) > -1e-9) and np.diff(com[40:, 0]).min() > -2e-3
     assert np.abs(mod[:, :2] - ref[:, :2]).max() < 0.06  # footsteps are only nudged
     # The CoM stays between the feet: within a step width of the support foot's side.
     assert com[:, 1].min() > mod[:, 1].min() - 0.05 and com[:, 1].max() < mod[:, 1].max() + 0.05
@@ -470,6 +615,7 @@ def test_bipedal_walk_is_physically_sensible(call):
     ("inverted_pendulum_mpc", dict(state=X0, dt=0.0)),
     ("inverted_pendulum_simulate", dict(controller="pid")),
     ("inverted_pendulum_simulate", dict(sim_time=0.0)),
+    ("inverted_pendulum_simulate", dict(time_loop="float")),
     ("inverted_pendulum_simulate", dict(initial_state=[0.0])),
     ("quintic_trajectory_3d", dict(start_pos=[0.0, 0.0], goal_pos=[1.0, 1.0, 1.0], duration=1.0)),
     ("quintic_trajectory_3d", dict(start_pos=[0.0] * 3, goal_pos=[1.0] * 3, duration=0.0)),
@@ -486,6 +632,13 @@ def test_bipedal_walk_is_physically_sensible(call):
     ("quadrotor_simulate", dict(waypoints=WAYPOINTS, dt=0.0)),
     ("quadrotor_simulate", dict(waypoints=WAYPOINTS, laps=0)),
     ("quadrotor_simulate", dict(waypoints=WAYPOINTS, inertia=[1.0, 0.0, 1.0])),
+    ("quadrotor_simulate", dict(waypoints=WAYPOINTS, initial_attitude=[0.0, 0.0])),
+    ("quadrotor_simulate", dict(waypoints=WAYPOINTS, initial_attitude=[0.0, math.nan, 0.0])),
+    ("quadrotor_simulate", dict(waypoints=WAYPOINTS, position_gains=[1.0, 1.0])),
+    ("quadrotor_simulate", dict(waypoints=WAYPOINTS, formulas="fixed")),
+    ("quadrotor_control_step", dict(position=[0.0] * 3, velocity=[0.0] * 3, attitude=[0.0] * 3,
+                                    desired_position=[0.0] * 3,
+                                    attitude_rate_gains=[1.0, math.inf, 1.0])),
     ("rocket_landing", dict(initial_state=ROCKET_X0[:13])),
     ("rocket_landing", dict(initial_state=ROCKET_X0, final_state=[0.0] * 3)),
     ("rocket_landing", dict(initial_state=ROCKET_X0, nodes=2)),
@@ -500,6 +653,7 @@ def test_bipedal_walk_is_physically_sensible(call):
     ("bipedal_planner", dict(footsteps=FOOTSTEPS, time_split=0)),
     ("bipedal_planner", dict(footsteps=FOOTSTEPS, a=0.0, b=0.0)),
     ("bipedal_planner", dict(footsteps=FOOTSTEPS, walk_primitive="kajita")),
+    ("bipedal_planner", dict(footsteps=FOOTSTEPS, com_integration="euler")),
 ])
 def test_malformed_arguments_raise(call, name, kwargs):
     with pytest.raises(ValueError):

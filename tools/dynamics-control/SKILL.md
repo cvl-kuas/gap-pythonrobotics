@@ -56,10 +56,11 @@ cmd = ctx.tool("dynamics-control.quadrotor_control_step",
                position=p, velocity=v, attitude=[roll, pitch, yaw],
                desired_position=seg["positions"][k], desired_velocity=seg["velocities"][k],
                desired_acceleration=seg["accelerations"][k])
-# {"thrust": 1.96, "torques": [roll, pitch, yaw], "desired_attitude": [...], "angular_acceleration": [...]}
+# {"thrust": 1.96 / (cos(roll) * cos(pitch)), "torques": [roll, pitch, yaw], "desired_attitude": [...], "angular_acceleration": [...]}
 flight = ctx.tool("dynamics-control.quadrotor_simulate",
                   waypoints=[[-5, -5, 5], [5, -5, 5], [5, 5, 5], [-5, 5, 5]])
-# {"time": [...], "positions": [...], "attitudes": [...], "reference": [...], "final_position": [...], "max_tracking_error": 0.99}
+# {"time": [...400], "positions": [...], "attitudes": [...], "reference": [...], "final_position": [...],
+#  "max_tracking_error": 0.14, "max_altitude_error": 0.0}
 ```
 
 Planners return a whole trajectory:
@@ -87,7 +88,7 @@ walk = ctx.tool("dynamics-control.bipedal_planner",
   acceleration: `quintic_trajectory_3d` (not only for drones).
 - A simple quadrotor attitude/thrust command for a trajectory sample
   (`quadrotor_control_step`), or a quick look at how that controller flies a
-  waypoint loop (`quadrotor_simulate`).
+  waypoint loop or recovers from a tilt (`quadrotor_simulate`).
 - A powered-descent guidance trajectory with thrust, gimbal, tilt, rate and
   glide-slope limits and free time of flight: `rocket_landing`.
 - A centre-of-mass reference and dynamically consistent foot placements for
@@ -120,25 +121,43 @@ walk = ctx.tool("dynamics-control.bipedal_planner",
   upright. The default weights `q_diag=[0, 1, 1, 0]` ignore the cart
   position: the pole is balanced while the cart ends about 1.8 m away.
   Weight `q_diag[0]` to bring it back.
-- The pendulum simulator's plant is the controller's own linear model, and
-  runs `ceil(sim_time / dt)` steps or one more (float accumulation, as
-  upstream: 51 steps for 5 s at 0.1 s).
+- The pendulum simulator's plant is the controller's own linear model (as
+  upstream), so it says nothing about large angles. It takes
+  `ceil(sim_time / dt)` steps; `time_loop="upstream"` keeps PythonRobotics'
+  accumulated `time += dt` loop, which takes one step too many for some
+  values (51 steps for 5 s at 0.1 s).
 - `riccati="upstream"` reproduces PythonRobotics' loosely converged LQR
   gain (about 3e-5 relative from the default, converged one).
-- **Quadrotor: x/y are open loop by default.** PythonRobotics defines x/y
-  gains but tracks horizontally by acceleration feed-forward only, and has
-  no attitude damping, so the vehicle oscillates and drifts (about 1 m on
-  the demo loop). Set `position_gains`/`velocity_gains` x, y entries and
-  `attitude_rate_gains` for feedback. Torques act directly on Euler-angle
+- **Quadrotor thrust is tilt-compensated.** `thrust` is
+  `m*(g + az + PD) / (cos(roll)*cos(pitch))` of the `attitude` passed in, so
+  its vertical part is what the altitude loop asked for at any tilt (the
+  divisor is floored at 0.5: past 60° of tilt altitude is given up). Pass
+  the attitude the thrust will act along: `quadrotor_simulate` evaluates it
+  after the step's attitude update and holds z exactly on a level
+  loop or after a tilt disturbance (`initial_attitude`); a loop that applies
+  the thrust one attitude update later is off by O(dt) (about 2 cm on the
+  demo at 0.1 s). Climbing or descending is tracked to about `v_z*dt/2`
+  (5 cm at 1.9 m/s and 0.1 s), the semi-implicit Euler error.
+- **Quadrotor gains default to a closed loop**: `position_gains [4, 4, 1]`,
+  `velocity_gains [4, 4, 1]`, `attitude_gains [25, 25, 25]`,
+  `attitude_rate_gains [7, 7, 7]` (tuned for the default mass, unit inertia
+  and `dt <= 0.1`; the attitude loop needs `2*kd*dt + kp*dt^2 < 4*I`). x/y then follow the
+  demo loop within 0.15 m (the attitude loop's lag at 3.75 m/s; the law has
+  no attitude-rate feed-forward). Never set x/y feedback without attitude
+  damping: that loop is unstable. Torques act directly on Euler-angle
   rates; `attitude` is `[roll, pitch, yaw]`, ZYX.
-- `formulas="upstream"` keeps two PythonRobotics errors: the desired pitch
-  uses `-ay*sin(yaw)` (should be `+`; matters only for `desired_yaw != 0`),
-  and the rotation matrix's last entry is `cos(pitch)*cos(yaw)` instead of
-  `cos(pitch)*cos(roll)`, which hides the altitude lost when rolling. With
-  the corrected matrix the demo loop sags about 0.2 m in z, because the
-  thrust law does not compensate for tilt.
-- `quadrotor_simulate` flies each segment for `t <= segment_time`, one step
-  more than `segment_time / dt`, as upstream; `time` counts actual steps.
+- `formulas="upstream"` is PythonRobotics' loop, number for number, with its
+  defects: thrust not compensated for tilt and a rotation matrix whose last
+  entry is `cos(pitch)*cos(yaw)` instead of `cos(pitch)*cos(roll)` (the demo
+  loop sags 0.26 m); small-angle desired roll/pitch with `-ay*sin(yaw)` in
+  the pitch (should be `+`); x/y gains defined but never applied and no
+  attitude damping (0.6 m off on the demo, tens of metres off with
+  `desired_yaw != 0` or an initial tilt) — these gains are what `None`
+  means in this mode, explicit gains still apply; and a `t <= segment_time`
+  loop that flies each segment one step longer (408 steps instead of 400).
+- `max_tracking_error` compares `positions[k]` (after step `k`) with
+  `reference[k + 1]`, the target at that instant; `reference[k]` is the
+  target at the start of step `k`.
 - **Rocket frames and units:** inertial x is up, the body x axis is the
   thrust axis, the quaternion is scalar-first, `U` is in the body frame,
   angles are radians. The defaults are PythonRobotics' normalised problem
@@ -157,6 +176,9 @@ walk = ctx.tool("dynamics-control.bipedal_planner",
   actually steps on; they differ from the reference by design.
 - `walk_primitive="upstream"` keeps PythonRobotics' doubly rotated terminal
   velocity; it only differs from the default when a heading is non-zero.
-- The biped CoM is integrated with explicit Euler (`time_split` sub-steps),
-  as upstream, so it drifts slightly from the analytic pendulum the foot
-  placement assumes.
+- The biped CoM is the exact pendulum solution over each support phase, the
+  one the foot placement assumes. `com_integration="upstream"` keeps
+  PythonRobotics' explicit Euler (`time_split` sub-steps), which lags it:
+  about 1.4 cm of CoM and 1.7 cm of foot placement over the five-step demo.
+  Reproducing upstream exactly takes both `walk_primitive="upstream"` and
+  `com_integration="upstream"`.

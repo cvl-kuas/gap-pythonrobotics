@@ -18,12 +18,19 @@ forward/lateral gains are applied along the wrong axes whenever the heading
 is not zero. The default here rotates once; ``walk_primitive="upstream"``
 reproduces upstream.
 
+Upstream inaccuracy: the CoM is integrated by explicit Euler with
+``time_split`` sub-steps, while the foot placement is derived from the
+exact pendulum solution over a support phase (the ``cosh``/``sinh`` terms),
+so the simulated CoM lags the motion the placement was planned for
+(``(1 + h)^n < e^(n*h)``). The default evaluates the closed-form solution
+``x(t) = p + (x0 - p)*cosh(t/Tc) + Tc*v0*sinh(t/Tc)`` at the same sample
+times; ``com_integration="upstream"`` keeps the Euler loop.
+
 Other deviations from upstream: the planner class and its accumulating lists are
 one pure function; the initial CoM state, the initial support foot and
 gravity are arguments (upstream: ``[0, 0, 0.01, 0]``, the origin, 9.8); the
 CoM is also returned with its time stamps and its state at the end of the
-last support phase. The integration is upstream's explicit Euler with
-``time_split`` sub-steps, sampled every ``sample_every`` sub-steps.
+last support phase, sampled every ``sample_every`` sub-steps.
 """
 
 from __future__ import annotations
@@ -34,7 +41,7 @@ import numpy as np
 
 
 def walk(footsteps, com_state, z_c, t_sup, a, b, gravity, time_split, sample_every,
-         initial_foot, walk_primitive="corrected"):
+         initial_foot, walk_primitive="corrected", com_integration="analytic"):
     """Returns ``(times, com, final_state, reference_footsteps, modified_footsteps)``."""
     steps = np.asarray(footsteps, dtype=float)
     if steps.ndim != 2 or steps.shape[0] == 0 or steps.shape[1] != 3 \
@@ -57,7 +64,10 @@ def walk(footsteps, com_state, z_c, t_sup, a, b, gravity, time_split, sample_eve
         raise ValueError("sample_every must be an integer >= 1")
     if walk_primitive not in ("corrected", "upstream"):
         raise ValueError('walk_primitive must be "corrected" or "upstream"')
+    if com_integration not in ("analytic", "upstream"):
+        raise ValueError('com_integration must be "analytic" or "upstream"')
     upstream_primitive = walk_primitive == "upstream"
+    euler = com_integration == "upstream"
     time_split, sample_every = int(time_split), int(sample_every)
 
     px, py = float(foot[0]), float(foot[1])  # reference footstep position
@@ -75,7 +85,19 @@ def walk(footsteps, com_state, z_c, t_sup, a, b, gravity, time_split, sample_eve
     n_steps = len(steps)
     for n in range(1, n_steps + 1):
         # Simulate the pendulum about the current (modified) foot placement.
+        x0, x0_dot, y0, y0_dot = xi, xi_dot, yi, yi_dot
         for i in range(time_split):
+            if not euler:  # exact pendulum state at the end of sub-step i
+                ch = math.cosh((i + 1) * delta_time / tc)
+                sh = math.sinh((i + 1) * delta_time / tc)
+                xi = px_star + (x0 - px_star) * ch + tc * x0_dot * sh
+                xi_dot = (x0 - px_star) / tc * sh + x0_dot * ch
+                yi = py_star + (y0 - py_star) * ch + tc * y0_dot * sh
+                yi_dot = (y0 - py_star) / tc * sh + y0_dot * ch
+                if i % sample_every == 0:
+                    times.append((n - 1) * t_sup + (i + 1) * delta_time)
+                    com.append([xi, yi])
+                continue
             x_dot2 = gravity / z_c * (xi - px_star)
             xi += xi_dot * delta_time
             xi_dot += x_dot2 * delta_time
