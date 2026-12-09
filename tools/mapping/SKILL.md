@@ -161,7 +161,10 @@ q = ctx.tool("mapping.grid_map_query", grid=m["grid"], origin=m["origin"],
   unique heading. Tune `r0` if objects merge or split.
 - `normal_vector_estimation` returns a normal of arbitrary sign; flip it
   towards the sensor if needed. Without a dominant plane the result is
-  `found: False`.
+  `found: False`. The default `"ransac"` (upstream) passes every candidate
+  plane through the centroid of *all* points, so clutter on one side (a box
+  on the floor) can hide a plane that most points lie on; use
+  `method="ransac_sample"` (standard RANSAC) for cluttered clouds.
 - `point_cloud_sampling`: `"voxel"` returns voxel means (new points, no
   `indices`); `"poisson_disk"` may return fewer than `n_points`
   (`complete: False`); `"farthest"` raises `ValueError` if `n_points`

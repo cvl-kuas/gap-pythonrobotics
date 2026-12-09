@@ -47,11 +47,12 @@ def _backtrack(parents: dict, cell) -> list:
 
 
 def best_first(grid: Grid, start, goal, *, connectivity=8, cost_weight=1.0,
-               heuristic_weight=1.0, any_angle=False):
+               heuristic_weight=1.0, any_angle=False, supercover=False):
     """Generic best-first search: priority = cost_weight*g + heuristic_weight*h.
 
     ``(1, 1)`` is A*, ``(1, 0)`` Dijkstra, ``(0, 1)`` greedy best-first.
-    ``any_angle=True`` adds the Theta* parent-shortcut step.
+    ``any_angle=True`` adds the Theta* parent-shortcut step; ``supercover``
+    selects its line-of-sight test (see ``Grid.line_of_sight``).
     """
     motions = _motions(connectivity)
     g = {start: 0.0}
@@ -73,7 +74,7 @@ def best_first(grid: Grid, start, goal, *, connectivity=8, cost_weight=1.0,
             parent, cost = current, g[current] + step
             if any_angle and parents[current] is not None:
                 grand = parents[current]
-                if grid.line_of_sight(grand, nxt):
+                if grid.line_of_sight(grand, nxt, supercover):
                     parent = grand
                     cost = g[grand] + math.hypot(nxt[0] - grand[0], nxt[1] - grand[1])
             if cost < g.get(nxt, math.inf):

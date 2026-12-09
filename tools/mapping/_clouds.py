@@ -74,8 +74,18 @@ def triangle_normal(p1, p2, p3):
     return normal / norm
 
 
-def ransac_plane(pts, inlier_ratio_threshold, inlier_distance, probability, seed):
-    """RANSAC plane through the centroid: ``(centre, normal | None, ratio, iterations)``."""
+def ransac_plane(pts, inlier_ratio_threshold, inlier_distance, probability, seed,
+                 anchor="centroid"):
+    """RANSAC plane: ``(point_on_plane, normal | None, ratio, iterations)``.
+
+    ``anchor="centroid"`` is upstream's: the sampled triangle only gives the
+    normal and every candidate passes through the centroid of *all* points,
+    so outliers on one side shift every candidate off the true plane.
+    ``anchor="sample"`` is standard RANSAC: each candidate is the plane through
+    its three sampled points, and the returned point is the inliers' centroid.
+    """
+    if anchor not in ("centroid", "sample"):
+        raise ValueError('anchor must be "centroid" or "sample"')
     if not 0.0 < inlier_ratio_threshold < 1.0:
         raise ValueError("inlier_ratio_threshold must be in (0, 1)")
     if not 0.0 < probability < 1.0:
@@ -94,10 +104,14 @@ def ransac_plane(pts, inlier_ratio_threshold, inlier_distance, probability, seed
         normal = triangle_normal(*pts[ids])
         if normal is None:
             continue
-        ratio = float(np.mean(np.abs((pts - centre) @ normal) <= inlier_distance))
+        through = centre if anchor == "centroid" else pts[ids[0]]
+        inliers = np.abs((pts - through) @ normal) <= inlier_distance
+        ratio = float(np.mean(inliers))
         best_ratio = max(best_ratio, ratio)
         if ratio > inlier_ratio_threshold:
-            return centre, normal, ratio, iteration
+            if anchor == "sample":
+                through = pts[inliers].mean(axis=0)
+            return through, normal, ratio, iteration
     return centre, None, best_ratio, max_iter
 
 

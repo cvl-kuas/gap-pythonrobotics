@@ -243,6 +243,25 @@ def test_state_machine_guard_expressions(tool_registry, guard, context, passes):
     assert ("failed" in out["reason"]) is (not passes)
 
 
+def test_validate_numbers_and_reachability_survive_a_bad_guard(tool_registry):
+    # Regression (found in gap-mobile's 3D port): a transition rejected for its
+    # guard was dropped before the duplicate check (later transitions were
+    # renumbered) and before the reachability search (everything behind it
+    # was reported unreachable).
+    d = {"initial": "a", "states": ["a", "b", "c"], "transitions": [
+        {"source": "a", "event": "go", "target": "b",
+         "guard": {"key": "battery", "op": ">="}},           # 0: no threshold
+        {"source": "b", "event": "go", "target": "c"},       # 1
+        {"source": "b", "event": "go", "target": "a"}]}      # 2: duplicate of 1
+    out = tool_registry.invoke("mission-planning.state_machine_validate", None, definition=d)
+    assert not out["valid"]
+    msgs = [p["message"] for p in out["problems"]]
+    assert any(m.startswith("transition 0 guard") for m in msgs), msgs
+    assert any(m.startswith("transitions 1 and 2 ") for m in msgs), msgs
+    assert out["unreachable"] == []
+    assert not any(p["kind"] == "unreachable_state" for p in out["problems"])
+
+
 def test_state_machine_validate_reports_problems(tool_registry):
     def validate(definition):
         return tool_registry.invoke("mission-planning.state_machine_validate", None,

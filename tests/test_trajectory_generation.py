@@ -439,7 +439,9 @@ UPSTREAM_DMP_REPLAY = {0: [0.009580505385433341, 0.04462319753279507],
                        400: [4.008475885677863, -0.722427721954754],
                        471: [4.666788194251358, -0.9280768631229334]}
 UPSTREAM_DMP_REPLAY_MAX_ERROR = 0.097984954747518  # max |replay - demonstration|
-UPSTREAM_DMP_REPLAY_RMS = 0.04527147200513997
+UPSTREAM_DMP_REPLAY_RMS = 0.04527147200513997  # upstream's rows vs samples (one step late)
+#: dmp_fit's fit_rmse: the replay at t = k dt against sample k
+DMP_FIT_RMSE = 0.040334245812322714
 #: start moved by (+0.5, +0.2), goal by (-1.0, -0.3)
 UPSTREAM_DMP_SHIFTED = {100: [1.186553791444681, 1.4984763211907675],
                         471: [3.682888121578607, -1.2321101236538394]}
@@ -462,7 +464,7 @@ def test_dmp_fit_matches_upstream(dmp):
     assert model["n_samples"] == 472 and model["n_basis"] == 10
     assert np.allclose(model["weights"], UPSTREAM_DMP_WEIGHTS, rtol=1e-8, atol=1e-8)
     assert model["start"] == demo[0].tolist() and model["goal"] == demo[-1].tolist()
-    assert model["fit_rmse"] == pytest.approx(UPSTREAM_DMP_REPLAY_RMS, rel=1e-8)
+    assert model["fit_rmse"] == pytest.approx(DMP_FIT_RMSE, rel=1e-8)
 
 
 def test_dmp_rollout_reproduces_demonstration_and_upstream(tool_registry, dmp):
@@ -478,8 +480,50 @@ def test_dmp_rollout_reproduces_demonstration_and_upstream(tool_registry, dmp):
     error = np.abs(path[1:] - demo)
     assert error.max() == pytest.approx(UPSTREAM_DMP_REPLAY_MAX_ERROR, rel=1e-6)
     assert error.max() < 0.1  # the noise amplitude of the demonstration
+    rms = np.sqrt(np.mean(np.sum((path[1:] - demo) ** 2, axis=1)))
+    assert rms == pytest.approx(UPSTREAM_DMP_REPLAY_RMS, rel=1e-8)
     assert out["goal_error"] == pytest.approx(float(np.linalg.norm(path[-1] - demo[-1])))
     assert out["goal_error"] < 0.06
+
+
+def test_dmp_fit_rmse_compares_samples_at_the_same_time(tool_registry):
+    # Regression (found in gap-mobile's 3D port): fit_rmse compared replay[1:]
+    # (t = (k+1) dt) with the demonstration's sample k (t = k dt), adding a
+    # one-step lag to the error (0.0120 instead of 0.0061 here).
+    u = np.linspace(0.0, 1.0, 100)
+    demo = np.column_stack([0.6 * u, 0.15 * np.sin(np.pi * u) + 0.05 * u])
+    model = tool_registry.invoke(T + "dmp_fit", None, demonstration=demo.tolist(),
+                                 duration=2.0, n_basis=20)
+    out = tool_registry.invoke(T + "dmp_rollout", None, weights=model["weights"],
+                               start=model["start"], goal=model["goal"], duration=2.0,
+                               dt=model["dt"], n_steps=len(demo))
+    replay = np.array(out["path"])
+    assert out["time"][:len(demo)] == pytest.approx(np.arange(len(demo)) * model["dt"])
+    same_time = np.sqrt(np.mean(np.sum((replay[:-1] - demo) ** 2, axis=1)))
+    assert model["fit_rmse"] == pytest.approx(same_time, rel=1e-12)
+    assert model["fit_rmse"] < 0.008
+
+
+def test_dmp_scaling_none_learns_a_motion_that_returns_to_its_start(tool_registry):
+    # Ported from gap-mobile's 3D port: with upstream's goal - start scaling a
+    # demonstration that ends where it started in one dimension cannot be fit.
+    u = np.linspace(0.0, 1.0, 100)
+    demo = np.column_stack([0.6 * u, 0.35 * np.sin(np.pi * u) ** 2])  # y: out and back
+    demo[-1, 1] = 0.0  # exactly back at the start (sin(pi)**2 is 1.5e-32)
+    with pytest.raises(ValueError, match='scaling="none"'):
+        tool_registry.invoke(T + "dmp_fit", None, demonstration=demo.tolist(), duration=2.0)
+    model = tool_registry.invoke(T + "dmp_fit", None, demonstration=demo.tolist(),
+                                 duration=2.0, n_basis=20, scaling="none")
+    assert model["scaling"] == "none" and model["fit_rmse"] < 0.03
+    out = tool_registry.invoke(T + "dmp_rollout", None, weights=model["weights"],
+                               start=model["start"], goal=[0.5, 0.0], duration=2.0,
+                               dt=model["dt"], scaling="none")
+    path = np.array(out["path"])
+    assert out["goal_error"] < 0.02
+    assert path[:, 1].max() == pytest.approx(0.35, abs=0.02)  # the excursion keeps its size
+    with pytest.raises(ValueError, match="scaling"):
+        tool_registry.invoke(T + "dmp_fit", None, demonstration=demo.tolist(), duration=2.0,
+                             scaling="unit")
 
 
 def test_dmp_generalises_to_new_endpoints(tool_registry, dmp):

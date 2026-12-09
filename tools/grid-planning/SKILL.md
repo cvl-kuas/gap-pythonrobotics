@@ -124,7 +124,10 @@ out = ctx.tool("grid-planning.flow_field", start=..., goal=..., obstacles=...,
 - `resolution` should be at most `robot_radius`, otherwise thin obstacles
   can fall between cell centres.
 - `theta_star` returns only turning points; the other planners return every
-  cell on the path.
+  cell on the path. By default (upstream) its shortcuts are checked on a
+  Bresenham line, which can clip the corner of an occupied cell: a segment
+  may pass well inside `robot_radius` of an obstacle. Pass
+  `line_of_sight="supercover"` to require every crossed cell to be free.
 - `potential_field` is not complete. In a local minimum it returns
   `found: False` with the partial descent in `path`. Its `robot_radius` is
   the repulsion range, with a larger default than the search planners.

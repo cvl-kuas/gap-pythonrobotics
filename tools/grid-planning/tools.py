@@ -209,14 +209,24 @@ def theta_star(
     resolution: float = 1.0,
     robot_radius: float = 1.0,
     bounds: list[float] | None = None,
+    line_of_sight: str = "bresenham",
 ) -> GridPath:
     """Theta*: A* whose path segments may cut across cells in line of sight.
 
     The returned path holds only the turning points, not every cell.
-    Arguments as for ``grid-planning.a_star``.
+    Arguments as for ``grid-planning.a_star``, plus:
+
+    Args:
+        line_of_sight: ``"bresenham"`` (upstream): a shortcut is checked on
+            a Bresenham line, which skips cells the segment crosses, so it can
+            clip an occupied (inflated) cell and pass closer than
+            ``robot_radius`` to an obstacle. ``"supercover"``: every cell the
+            segment crosses must be free; use it when the clearance matters.
     """
+    if line_of_sight not in ("bresenham", "supercover"):
+        raise ValueError('line_of_sight must be "bresenham" or "supercover"')
     return _plan(_search.best_first, start, goal, obstacles, resolution, robot_radius,
-                 bounds, any_angle=True)
+                 bounds, any_angle=True, supercover=line_of_sight == "supercover")
 
 
 @tool(name="grid-planning.potential_field",
