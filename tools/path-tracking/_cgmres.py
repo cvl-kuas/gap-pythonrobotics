@@ -17,17 +17,17 @@ for its time derivative matrix-free with GMRES.
 Differences from upstream:
 
 - stateless: the ``N x 6`` solution is an argument and a result instead of
-  the attributes of ``NMPCControllerCGMRES``; :func:`initial_solution` is
-  upstream's start (inputs and dummies 1, multipliers 0);
-- the terminal cost is ``0.5 |x_N - reference|^2`` for any reference
-  ``[x, y, yaw, v]``; upstream hard-codes the origin at rest;
+  the attributes of ``NMPCControllerCGMRES``;
+- the terminal cost is ``0.5 w |x_N - reference|^2`` for any reference
+  ``[x, y, yaw, v]`` and weight ``w`` (``terminal_weight``, default 1);
+  upstream hard-codes the origin at rest and ``w = 1``;
 - wheel base, input limits, dummy weights, horizon and gains are arguments
   (upstream's module constants are the defaults), and the control period
   ``dt`` over which the solution is integrated is separate from the
   finite-difference tick (upstream uses one number, 0.01, for both);
 - a solution that turns non-finite or leaves ``|value| <= DIVERGED`` is a
-  clean ``ok = False`` exit (the continuation method has no globalisation;
-  upstream runs on with astronomically large inputs).
+  clean ``ok = False`` exit (upstream runs on with astronomically large
+  inputs).
 
 Upstream bugs, corrected by default and selectable for comparison:
 
@@ -44,6 +44,49 @@ Upstream bugs, corrected by default and selectable for comparison:
   (when its residual test passes on the very first iteration upstream
   crashes on ``None``; the port then applies upstream's update with zero
   coefficients).
+
+The continuation method on its own has no globalisation: upstream starts it
+from a guess that does not satisfy the optimality condition, integrates with
+``zeta * dt = 1`` (a full Newton step per tick) and nothing stops a dummy
+input from crossing zero, after which the multiplier has the wrong sign and
+the solution runs away. ``gmres_update="exact"`` (the default) is therefore
+:func:`robust_step`, Ohtsuka's scheme with its safeguards, and
+``gmres_update="upstream"`` is upstream's whole solver (its start, its update,
+no safeguards), :func:`cgmres_step`:
+
+- start: the optimality condition is *solved* before the first prediction.
+  For a horizon of length zero it decouples into one scalar problem per input
+  (:meth:`Problem.stage_solution`, bisection); Newton-GMRES carries that to
+  the horizon of the first call;
+- order: the command is the first stage of the solution for the *measured*
+  state (``F`` about 0 there) and the solution handed back is that solution
+  predicted one period ahead; upstream applies the predicted solution one
+  period early, where its ``F`` is not small;
+- the prediction ``F(U, x + h x', t + h)`` uses the horizon at ``t + h`` (it
+  is growing), which upstream leaves out;
+- GMRES is restarted on the true residual when ``max_iterations`` is smaller
+  than the system, instead of stopping with a truncated solve;
+- step limit: the update is shortened so that no dummy input or multiplier
+  loses more than ``BOUNDARY`` of its value (the fraction-to-the-boundary
+  rule of interior-point methods), which keeps ``dummy > 0`` and ``mu > 0``;
+- monitoring: when the optimality error ``|F|`` of the incoming solution at
+  the measured state exceeds ``residual_limit`` it is corrected first by
+  damped Newton-GMRES (backtracking on ``|F|``) and, if that stalls, by a
+  descent on the cost itself with the inputs written as
+  ``u = u_max sin(theta)`` (L-BFGS-B, which cannot end in a saddle), from the
+  current solution and then from the closed-form start. Only when all of
+  that fails is the update a clean failure;
+- stationary points: at rest with zero inputs ``F = 0`` whenever the
+  remaining error is abeam, however large (steering does nothing at
+  standstill), and upstream's controller stays there as well. A parked
+  vehicle is compared with ``4 x 2 x 4`` go-and-stop manoeuvres and, when one
+  is cheaper, the solution is replaced by the minimum the descent reaches
+  from it (:func:`escape`).
+
+What the safeguards do not change is the optimal control problem: with
+upstream's weights the vehicle parks up to a few decimetres beside the
+reference because removing the rest costs more input than it is worth (see
+the bundle's SKILL.md for measured numbers).
 """
 
 from __future__ import annotations
@@ -51,16 +94,35 @@ from __future__ import annotations
 import math
 
 import numpy as np
+from scipy.optimize import minimize
 
 STAGE = 6  # [accel, steer, dummy_accel, dummy_steer, mu_accel, mu_steer]
 STEER_GRADIENTS = ("exact", "upstream")
 GMRES_UPDATES = ("exact", "upstream")
 #: Inputs, dummies and multipliers are O(1) for a working controller.
 DIVERGED = 1e3
+#: Share of a dummy input or multiplier that one update may remove.
+BOUNDARY = 0.9
+#: Relative forward-difference step of the Newton Jacobian-vector products.
+NEWTON_DIFFERENCE = 1e-7
+#: Smallest dummy input of the closed-form start.
+TINY = 1e-12
+#: Speed error [m/s] and inputs below which the vehicle counts as parked.
+IDLE = 1e-3
+#: Cost a manoeuvre must save before a parked vehicle is set in motion again.
+ESCAPE_GAIN = 1e-3
+#: Input levels (share of the limits) of the manoeuvres a parked vehicle is compared with.
+ESCAPE_AMPLITUDES = (0.9, 0.6, 0.3, 0.15)
+RECOVERIES = ("none", "cold_start", "newton", "descent", "escape")
 
 
 def is_sane(solution: np.ndarray) -> bool:
     return bool(np.all(np.isfinite(solution)) and np.abs(solution).max() <= DIVERGED)
+
+
+def is_interior(solution: np.ndarray) -> bool:
+    """On the branch ``dummy > 0``, ``mu = phi / (2 dummy) > 0`` of the optimality condition."""
+    return bool(is_sane(solution) and np.all(solution[:, 2:] > 0.0))
 
 
 def initial_solution(horizon: int) -> np.ndarray:
@@ -68,6 +130,11 @@ def initial_solution(horizon: int) -> np.ndarray:
     sol = np.ones((horizon, STAGE))
     sol[:, 4:] = 0.0
     return sol
+
+
+def horizon_step(time, horizon_time, horizon_gain, n) -> float:
+    """Prediction step [s]: the horizon grows from zero to ``horizon_time``."""
+    return horizon_time * (1.0 - float(np.exp(-horizon_gain * time))) / float(n)
 
 
 def plant_step(state, accel, steer, dt, wheelbase):
@@ -93,25 +160,28 @@ class Problem:
     """Constants of one controller update."""
 
     def __init__(self, reference, dt_horizon, wheelbase, max_accel, max_steer, phi_accel,
-                 phi_steer, steer_gradient):
+                 phi_steer, steer_gradient, terminal_weight=1.0):
         self.ref = reference
+        self.w = terminal_weight
         self.dt = dt_horizon
         self.wb = wheelbase
+        self.a_max = max_accel
+        self.s_max = max_steer
         self.a2 = max_accel ** 2
         self.s2 = max_steer ** 2
         self.phi_a = phi_accel
         self.phi_s = phi_steer
         self.cos_power = 1 if steer_gradient == "exact" else 2
 
-    def residual(self, state, sol: np.ndarray) -> np.ndarray:
-        """Optimality residual ``F(U, x)``: per stage dH/du (4) and the constraints (2)."""
-        u1, u2, d1, d2, r1, r2 = sol.T.tolist()
-        n, dt, wb = len(u1), self.dt, self.wb
+    def _adjoint(self, state, u1, u2, dt):
+        """Rollout and costates: ``(end state, vs, lam3, lam4)``; ``lam[i]`` is the
+        costate at stage ``i + 1``, as upstream."""
+        n, wb = len(u1), self.wb
         xs, ys, yaws, vs = predict(state, u1, u2, dt, wb)
-        # Adjoint (costate) recursion from the terminal cost gradient; lam[i]
-        # is the costate at stage i + 1, as upstream.
-        l1, l2 = xs[-1] - self.ref[0], ys[-1] - self.ref[1]
-        l3, l4 = yaws[-1] - self.ref[2], vs[-1] - self.ref[3]
+        end = (xs[-1], ys[-1], yaws[-1], vs[-1])
+        w = self.w
+        l1, l2 = w * (end[0] - self.ref[0]), w * (end[1] - self.ref[1])
+        l3, l4 = w * (end[2] - self.ref[2]), w * (end[3] - self.ref[3])
         lam3, lam4 = [0.0] * n, [0.0] * n
         lam3[-1], lam4[-1] = l3, l4
         for i in range(n - 1, 0, -1):
@@ -120,6 +190,16 @@ class Problem:
             tmp2 = l1 * math.cos(yaw) + l2 * math.sin(yaw) + l3 * math.sin(u2[i]) / wb
             l3, l4 = l3 + dt * tmp1, l4 + dt * tmp2
             lam3[i - 1], lam4[i - 1] = l3, l4
+        return end, vs, lam3, lam4
+
+    def residual(self, state, sol: np.ndarray, dt: float | None = None) -> np.ndarray:
+        """Optimality residual ``F(U, x)``: per stage dH/du (4) and the constraints (2).
+
+        ``dt`` is the prediction step (default: the one of this update).
+        """
+        u1, u2, d1, d2, r1, r2 = sol.T.tolist()
+        n, wb = len(u1), self.wb
+        _, vs, lam3, lam4 = self._adjoint(state, u1, u2, self.dt if dt is None else dt)
         out = np.empty(n * STAGE)
         for i in range(n):
             k = i * STAGE
@@ -132,12 +212,65 @@ class Problem:
             out[k + 5] = u2[i] ** 2 + d2[i] ** 2 - self.s2
         return out
 
+    def stage_solution(self, state, n: int) -> np.ndarray:
+        """Exact solution for a horizon of length zero.
+
+        The costate is then the terminal gradient at ``state`` and every stage
+        is the same pair of scalar problems, solved in ``u = u_max sin(th)``,
+        ``dummy = u_max cos(th) > 0``, ``mu = phi / (2 dummy)``.
+        """
+        l3, l4 = self.w * (state[2] - self.ref[2]), self.w * (state[3] - self.ref[3])
+        c = l3 * state[3] / self.wb
+        row = np.empty(STAGE)
+        for k, (limit, phi) in enumerate(((self.a_max, self.phi_a), (self.s_max, self.phi_s))):
+            lo, hi = -0.5 * math.pi, 0.5 * math.pi
+            for _ in range(200):  # dummy * dH/du goes from -phi u_max to +phi u_max
+                mid = 0.5 * (lo + hi)
+                if mid in (lo, hi):
+                    break
+                u = limit * math.sin(mid)
+                slope = l4 if k == 0 else c * math.cos(u) ** self.cos_power
+                if limit * math.cos(mid) * (u + slope) + phi * u > 0.0:
+                    hi = mid
+                else:
+                    lo = mid
+            th = 0.5 * (lo + hi)
+            dummy = max(limit * math.cos(th), TINY)
+            row[k], row[2 + k], row[4 + k] = limit * math.sin(th), dummy, phi / (2.0 * dummy)
+        return np.tile(row, (n, 1))
+
+    def from_angles(self, theta: np.ndarray) -> np.ndarray:
+        """Solution with ``u = u_max sin(theta)``: constraints and dummy rows hold exactly."""
+        th = theta.reshape(-1, 2)
+        sol = np.empty((len(th), STAGE))
+        sol[:, 0], sol[:, 1] = self.a_max * np.sin(th[:, 0]), self.s_max * np.sin(th[:, 1])
+        sol[:, 2], sol[:, 3] = self.a_max * np.cos(th[:, 0]), self.s_max * np.cos(th[:, 1])
+        sol[:, 4], sol[:, 5] = self.phi_a / (2.0 * sol[:, 2]), self.phi_s / (2.0 * sol[:, 3])
+        return sol
+
+    def cost(self, state, theta: np.ndarray, dt: float):
+        """Cost per unit prediction step and its gradient in ``theta``:
+        ``0.5 |x_N - ref|^2 / dt + sum(0.5 u^2 - phi dummy)``."""
+        sol = self.from_angles(theta)
+        u1, u2 = sol[:, 0].tolist(), sol[:, 1].tolist()
+        end, vs, lam3, lam4 = self._adjoint(state, u1, u2, dt)
+        terminal = 0.5 * self.w * sum((a - r) ** 2 for a, r in zip(end, self.ref, strict=True))
+        value = terminal / dt + float(np.sum(0.5 * (sol[:, 0] ** 2 + sol[:, 1] ** 2)
+                                             - self.phi_a * sol[:, 2] - self.phi_s * sol[:, 3]))
+        slope_a = sol[:, 0] + np.asarray(lam4)
+        slope_s = sol[:, 1] + np.asarray(lam3) * np.asarray(vs[:-1]) / self.wb * np.cos(sol[:, 1])
+        grad = np.empty((len(sol), 2))
+        grad[:, 0] = slope_a * sol[:, 2] + self.phi_a * sol[:, 0]
+        grad[:, 1] = slope_s * sol[:, 3] + self.phi_s * sol[:, 1]
+        return value, grad.ravel()
+
 
 def _gmres_upstream(matvec, right, guess, ht, threshold, m):
     """Upstream's GMRES bookkeeping, kept verbatim. Returns ``(dU, iterations, converged)``."""
     r0 = right - matvec(guess)
     r0_norm = np.linalg.norm(r0)
-    vs = np.zeros((m, m + 1))
+    size = len(right)
+    vs = np.zeros((size, m + 1))
     vs[:, 0] = r0 / r0_norm
     hs = np.zeros((m + 1, m + 1))
     e = np.zeros((m + 1, 1))
@@ -145,7 +278,7 @@ def _gmres_upstream(matvec, right, guess, ht, threshold, m):
     ys_pre = None
     for i in range(m):
         av = matvec(vs[:, i])
-        sum_av = np.zeros(m)
+        sum_av = np.zeros(size)
         for j in range(i + 1):
             hs[j, i] = np.dot(av, vs[:, j])
             sum_av = sum_av + hs[j, i] * vs[:, j]
@@ -157,7 +290,7 @@ def _gmres_upstream(matvec, right, guess, ht, threshold, m):
         converged = bool(np.linalg.norm(judge) < threshold)
         if converged or i == m - 1:
             if ys_pre is None:  # upstream: TypeError
-                update = np.zeros(m)
+                update = np.zeros(size)
             else:
                 update = np.dot(vs[:, :i - 1], ys_pre[:i - 1]).flatten()
             return vs[:, i] * ht + update, i + 1, converged
@@ -168,9 +301,10 @@ def _gmres_upstream(matvec, right, guess, ht, threshold, m):
 def _gmres_exact(matvec, right, threshold, m):
     """GMRES from a zero initial guess (modified Gram-Schmidt Arnoldi, Givens rotations)."""
     beta = float(np.linalg.norm(right))
+    size = len(right)
     if beta < threshold:
-        return np.zeros(m), 0, True
-    vs = np.zeros((m, m + 1))
+        return np.zeros(size), 0, True
+    vs = np.zeros((size, m + 1))
     vs[:, 0] = right / beta
     hs = np.zeros((m + 1, m))  # Hessenberg matrix, rotated to upper triangular in place
     cs, sn = np.zeros(m), np.zeros(m)
@@ -199,25 +333,245 @@ def _gmres_exact(matvec, right, threshold, m):
             break
         vs[:, i + 1] = w / h_next
     if k == 0:
-        return np.zeros(m), 0, False
+        return np.zeros(size), 0, False
     y = np.linalg.solve(np.triu(hs[:k, :k]), g[:k])
     return vs[:, :k] @ y, k, bool(converged)
 
 
+def _gmres_restarted(matvec, right, threshold, m):
+    """GMRES(m), restarted on the true residual until it converges, stalls or
+    has spent as many iterations as there are unknowns (one cycle is full GMRES
+    when ``m`` is the size of the system). ``matvec`` takes unit vectors."""
+    x, total = np.zeros(len(right)), 0
+    r, r_norm = right, float(np.linalg.norm(right))
+    while True:
+        dx, k, converged = _gmres_exact(matvec, r, threshold, m)
+        x, total = x + dx, total + k
+        if converged or k == 0 or total >= len(right):
+            return x, total, converged
+        x_norm = float(np.linalg.norm(x))
+        r = right - matvec(x / x_norm) * x_norm
+        new_norm = float(np.linalg.norm(r))
+        if not new_norm < r_norm:  # no progress (or not finite): keep what there is
+            return x, total, False
+        r_norm = new_norm
+
+
+def _step_fraction(solution, step) -> float:
+    """Largest ``alpha <= 1`` for which no dummy input or multiplier loses more
+    than ``BOUNDARY`` of its (positive) value."""
+    current, change = solution[:, 2:], step[:, 2:]
+    shrinking = change < 0.0
+    if not shrinking.any():
+        return 1.0
+    return min(1.0, float(np.min(BOUNDARY * current[shrinking] / -change[shrinking])))
+
+
+def newton(problem, state, solution, tol, m, max_newton=20):
+    """Damped Newton-GMRES on ``F(U, x) = 0`` at a fixed state and horizon:
+    full GMRES for the step, the fraction-to-the-boundary rule and backtracking
+    on ``|F|``. Returns ``(solution, f_norm, gmres_iterations)``."""
+    n = len(solution)
+    f = problem.residual(state, solution)
+    fn = float(np.linalg.norm(f))
+    total = 0
+    for _ in range(max_newton):
+        if not fn > tol:  # solved, or not finite
+            break
+        eps = NEWTON_DIFFERENCE * (1.0 + float(np.linalg.norm(solution)))
+
+        def matvec(direction, solution=solution, f=f, eps=eps):
+            return (problem.residual(state, solution + (direction * eps).reshape(n, STAGE))
+                    - f) / eps
+
+        du, k, _ = _gmres_restarted(matvec, -f, min(0.1 * tol, 1e-3 * fn), m)
+        total += k
+        du = du.reshape(n, STAGE)
+        if not np.all(np.isfinite(du)):
+            break
+        alpha = _step_fraction(solution, du)
+        while alpha > 1e-6:
+            cand = solution + alpha * du
+            fc = problem.residual(state, cand)
+            fcn = float(np.linalg.norm(fc))
+            if fcn <= (1.0 - 1e-4 * alpha) * fn:
+                break
+            alpha *= 0.5
+        else:
+            break
+        solution, f, fn = cand, fc, fcn
+    return solution, fn, total
+
+
+def _angles(problem, solution) -> np.ndarray:
+    limits = np.array([problem.a_max, problem.s_max])
+    return np.arcsin(np.clip(solution[:, :2] / limits, -1.0, 1.0)).ravel()
+
+
+def descend(problem, state, solution):
+    """Minimise the cost itself from ``solution`` with the inputs written as
+    ``u = u_max sin(theta)`` (L-BFGS-B): a descent method ends in a minimum of
+    the cost, where ``F = 0``, never in a saddle or on the branch ``dummy < 0``."""
+    theta = _angles(problem, solution)
+    edge = 0.5 * math.pi - 1e-9
+    try:
+        result = minimize(lambda th: problem.cost(state, th, problem.dt),
+                          np.clip(theta, -edge, edge), jac=True, method="L-BFGS-B",
+                          bounds=[(-edge, edge)] * theta.size,
+                          options={"maxiter": 500, "ftol": 1e-15, "gtol": 1e-10})
+    except ArithmeticError:  # the cost overflows
+        return solution
+    return problem.from_angles(result.x)
+
+
+def escape(problem, state, solution, tol, limit, m):
+    """Leave a stationary point that is not the minimum.
+
+    With the vehicle at rest and every input zero, ``F = 0`` holds whenever the
+    remaining error is abeam (steering does nothing at standstill and
+    accelerating does not shorten the distance to first order), however large
+    that error is; the continuation method sits there for ever. Compare the
+    cost with that of go-and-stop manoeuvres (forward or backward, a constant
+    turn or an S-curve); if one is cheaper, descend on the cost from it and
+    polish with Newton. Returns ``(solution | None, f_norm, iterations)``.
+    """
+    n = len(solution)
+    here = problem.cost(state, _angles(problem, solution), problem.dt)[0]
+    go_stop = np.where(np.arange(n) < (n + 1) // 2, 1.0, -1.0)
+    best, best_cost = None, here - ESCAPE_GAIN / problem.dt
+    for amplitude in ESCAPE_AMPLITUDES:
+        for accel in (go_stop, -go_stop):
+            for steer in (np.ones(n), -np.ones(n), go_stop, -go_stop):
+                theta = math.asin(amplitude) * np.column_stack([accel, steer]).ravel()
+                cost = problem.cost(state, theta, problem.dt)[0]
+                if cost < best_cost:
+                    best, best_cost = theta, cost
+    if best is None:
+        return None, math.inf, 0
+    cand, fc, k = newton(problem, state, descend(problem, state, problem.from_angles(best)),
+                         tol, m)
+    if fc <= limit and is_interior(cand):
+        return cand, fc, k
+    return None, math.inf, k
+
+
+def recover(problem, state, solution, n, tol, limit, m):
+    """Find a solution with ``|F| <= limit`` at ``state``: Newton from the
+    incoming solution, a descent on the cost from it, then both from the
+    closed-form start. Returns ``(solution | None, f_norm, iterations, how)``."""
+    starts = []
+    if solution is not None and is_interior(solution):
+        starts.append((solution, "newton"))
+    starts.append((problem.stage_solution(state, n), "cold_start"))
+    total, best = 0, math.inf
+    for start, how in starts:
+        cand, fc, k = newton(problem, state, start, tol, m)
+        total += k
+        if fc <= limit and is_interior(cand):
+            return cand, fc, total, how
+        if problem.cos_power == 1 and problem.dt > 0.0:  # F is the gradient of the cost
+            base = cand if math.isfinite(fc) and is_interior(cand) else start
+            cand, fc, k = newton(problem, state, descend(problem, state, base), tol, m)
+            total += k
+            if fc <= limit and is_interior(cand):
+                return cand, fc, total, "descent" if how == "newton" else how
+        if math.isfinite(fc):
+            best = min(best, fc)
+    return None, best, total, "none"
+
+
+def robust_step(state, reference, solution, time, *, horizon, horizon_time, horizon_gain,
+                **params):
+    """One safeguarded C/GMRES update; ``solution`` is ``None`` on a cold start.
+    Keywords as :func:`_robust_step`; arithmetic that leaves the floats (a state
+    of 1e200, say) is the clean failure too.
+    """
+    try:
+        return _robust_step(state, reference, solution, time, horizon=horizon,
+                            horizon_time=horizon_time, horizon_gain=horizon_gain, **params)
+    except (ArithmeticError, ValueError) as error:  # x ** 2 overflows, math.cos(inf)
+        if isinstance(error, ValueError) and "math domain" not in str(error):
+            raise
+        return (None, None, None, math.inf, 0, False,
+                horizon_step(time, horizon_time, horizon_gain, horizon), "none",
+                "the optimality condition is not finite at this state")
+
+
+def _robust_step(state, reference, solution, time, *, horizon, dt, time_rate, residual_limit,
+                 zeta, difference_step, horizon_time, horizon_gain, threshold, max_iterations,
+                 wheelbase, max_accel, max_steer, phi_accel, phi_steer, steer_gradient,
+                 terminal_weight):
+    """The update behind :func:`robust_step`.
+
+    Returns ``(solution, command, current, f_norm, iterations, converged,
+    horizon_dt, recovery, reason)``. ``current`` solves the optimality
+    condition at ``state`` to ``f_norm <= residual_limit`` and ``command`` is
+    its first stage; ``solution`` is ``current`` predicted ``dt`` ahead, for
+    the next call. All three are ``None`` when no solution was found.
+    """
+    n, ht = horizon, difference_step
+    hdt = horizon_step(time, horizon_time, horizon_gain, n)
+    problem = Problem(reference, hdt, wheelbase, max_accel, max_steer, phi_accel, phi_steer,
+                      steer_gradient, terminal_weight)
+    size = n * STAGE
+    m = size if max_iterations is None else min(max_iterations, size)
+    recovery, total = "none", 0
+    with np.errstate(all="ignore"):
+        usable = solution is not None and is_interior(solution)
+        f = problem.residual(state, solution) if usable else None
+        fn = float(np.linalg.norm(f)) if usable else math.inf
+        if not fn <= residual_limit:
+            solution, fn, total, recovery = recover(
+                problem, state, solution if math.isfinite(fn) else None, n, threshold,
+                residual_limit, m)
+            if solution is None:
+                return (None, None, None, fn, total, False, hdt, recovery,
+                        "no solution of the optimality condition was found at this state")
+            f = problem.residual(state, solution)
+        if (problem.cos_power == 1 and hdt > 0.0 and abs(state[3] - reference[3]) <= IDLE
+                and float(np.abs(solution[:, :2]).max()) <= IDLE):
+            cand, fc, k = escape(problem, state, solution, threshold, residual_limit, m)
+            total += k
+            if cand is not None:
+                solution, fn, recovery = cand, fc, "escape"
+                f = problem.residual(state, solution)
+        current = solution
+        x, y, yaw, v = state
+        u1, u2 = float(current[0, 0]), float(current[0, 1])
+        ahead = [x + math.cos(yaw) * v * ht, y + math.sin(yaw) * v * ht,
+                 yaw + v / wheelbase * math.sin(u2) * ht, v + u1 * ht]
+        hdt_ahead = horizon_step(time + ht * time_rate, horizon_time, horizon_gain, n)
+        f_xt = problem.residual(ahead, current, hdt_ahead)  # F(U, x + h x', t + h)
+        right = -zeta * f - ((f_xt - f) / ht)
+
+        def matvec(direction):  # forward-difference Jacobian-vector product dF/dU . direction
+            return (problem.residual(ahead, current + (direction * ht).reshape(n, STAGE),
+                                     hdt_ahead) - f_xt) / ht
+
+        du, iterations, converged = _gmres_restarted(matvec, right, threshold, m)
+        step = du.reshape(n, STAGE) * dt
+        new = current
+        if np.all(np.isfinite(step)):
+            new = current + _step_fraction(current, step) * step
+            if not is_interior(new):
+                new = current  # no prediction this time; the next call corrects
+    command = [min(max(u1, -max_accel), max_accel), min(max(u2, -max_steer), max_steer)]
+    return new, command, current, fn, total + iterations, converged, hdt, recovery, "ok"
+
+
 def cgmres_step(state, reference, solution, time, *, dt, zeta, difference_step, horizon_time,
                 horizon_gain, threshold, max_iterations, wheelbase, max_accel, max_steer,
-                phi_accel, phi_steer, steer_gradient, gmres_update):
-    """One C/GMRES update (``NMPCControllerCGMRES.calc_input``).
+                phi_accel, phi_steer, steer_gradient, gmres_update, terminal_weight=1.0):
+    """One C/GMRES update without safeguards (``NMPCControllerCGMRES.calc_input``).
 
     Returns ``(solution, f_norm, iterations, converged, horizon_dt)``; the
     command is ``solution[0, :2]``.
     """
     n = len(solution)
     ht = difference_step
-    # The horizon grows from zero to horizon_time as time passes.
-    horizon_dt = horizon_time * (1.0 - float(np.exp(-horizon_gain * time))) / float(n)
+    horizon_dt = horizon_step(time, horizon_time, horizon_gain, n)
     problem = Problem(reference, horizon_dt, wheelbase, max_accel, max_steer, phi_accel,
-                      phi_steer, steer_gradient)
+                      phi_steer, steer_gradient, terminal_weight)
     x, y, yaw, v = state
     u1, u2 = float(solution[0, 0]), float(solution[0, 1])
     ahead = [x + math.cos(yaw) * v * ht, y + math.sin(yaw) * v * ht,
@@ -245,23 +599,40 @@ def cgmres_step(state, reference, solution, time, *, dt, zeta, difference_step, 
 
 
 def simulate(state, reference, steps, dt, time_scale, params):
-    """Closed loop of upstream ``main``: update the controller, apply the first input.
+    """Closed loop of upstream ``main``: update the controller, apply its input.
 
-    Returns ``(states, commands, f_norms, solution, ok)``; ``states`` has one
-    more row than ``commands``. Stops early when the solution diverges.
+    Returns ``(states, commands, f_norms, solution, reason, counts)``;
+    ``states`` has one more row than ``commands``, ``reason`` is ``"ok"`` or
+    why the rollout stopped early and ``counts`` the recoveries by kind.
     """
-    solution = initial_solution(params.pop("horizon"))
+    params = dict(params)
+    n = params.pop("horizon")
+    limit = params.pop("residual_limit")
+    upstream = params["gmres_update"] == "upstream"
+    if not upstream:
+        del params["gmres_update"]
+    solution = initial_solution(n) if upstream else None
     states, commands, f_norms = [list(state)], [], []
+    counts = dict.fromkeys(RECOVERIES[1:], 0)
     tick = dt * time_scale
     for i in range(1, steps + 1):
-        new, f_norm, _, _, _ = cgmres_step(state, reference, solution, float(i) * tick, dt=dt,
-                                           **params)
-        if not (is_sane(new) and math.isfinite(f_norm)):
-            return states, commands, f_norms, solution, False
+        if upstream:
+            new, f_norm, _, _, _ = cgmres_step(state, reference, solution, float(i) * tick,
+                                               dt=dt, **params)
+            if not (is_sane(new) and math.isfinite(f_norm)):
+                return states, commands, f_norms, solution, "the controller diverged", counts
+            command = [float(new[0, 0]), float(new[0, 1])]
+        else:
+            new, command, _, f_norm, _, _, _, recovery, reason = robust_step(
+                state, reference, solution, float(i) * tick, horizon=n, dt=dt,
+                time_rate=time_scale, residual_limit=limit, **params)
+            if new is None:
+                return states, commands, f_norms, solution, reason, counts
+            if recovery != "none":
+                counts[recovery] += 1
         solution = new
-        accel, steer = float(solution[0, 0]), float(solution[0, 1])
-        state = plant_step(state, accel, steer, dt, wheelbase=params["wheelbase"])
+        state = plant_step(state, command[0], command[1], dt, wheelbase=params["wheelbase"])
         states.append(state)
-        commands.append([accel, steer])
+        commands.append(command)
         f_norms.append(f_norm)
-    return states, commands, f_norms, solution, True
+    return states, commands, f_norms, solution, "ok", counts

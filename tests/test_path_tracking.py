@@ -446,8 +446,8 @@ UPSTREAM_CGMRES_FINAL_U = [0.0049733837382743415, 0.0024300766660715557]
 def test_cgmres_registered_with_schema(tool_registry, name):
     desc = tool_registry.get(name)
     assert desc.summary
-    assert {"reference", "dt", "horizon", "steer_gradient", "gmres_update"} <= set(
-        desc.schema.inputs)
+    assert {"reference", "dt", "horizon", "residual_limit", "terminal_weight",
+            "steer_gradient", "gmres_update"} <= set(desc.schema.inputs)
     assert {"ok", "reason"} <= set(desc.schema.outputs)
 
 
@@ -487,6 +487,38 @@ def test_cgmres_demo_matches_upstream(tool_registry):
     assert out["reached"] and out["position_error"] < 0.06
 
 
+# Upstream itself (NMPCControllerCGMRES and TwoWheeledSystem with main()'s loop
+# and clock, the start replaced) from three other starts, to the origin:
+# - CGMRES_LOST: an element of its solution first exceeds 1e3 in calc_input()
+#   number 15; over 400 steps |u_1| peaks at 1.1e6 m/s^2 and the plant ends
+#   164 km away;
+CGMRES_LOST = [5.0, -5.0, 3.0, 0.5]
+UPSTREAM_CGMRES_LOST_FIRST_HUGE_STEP = 15
+UPSTREAM_CGMRES_LOST_MAX_ACCEL = 1111802.3573003896
+UPSTREAM_CGMRES_LOST_ERROR_400 = 164030.6306784691
+# - CGMRES_SIDEWAYS (at rest 3 m from the origin, heading at right angles to
+#   the line of sight): 926 km away after 1499 steps, |u_1| up to 6.4e5;
+CGMRES_SIDEWAYS = [-3.0, 0.0, math.pi / 2, 0.0]
+UPSTREAM_CGMRES_SIDEWAYS_ERROR = 925650.326074562
+UPSTREAM_CGMRES_SIDEWAYS_MAX_ACCEL = 636781.5698254664
+# - CGMRES_ABEAM (at rest, the origin 3 m abeam): it never leaves; state after
+#   1499 steps and the largest |u_1| applied.
+CGMRES_ABEAM = [0.0, 3.0, 0.0, 0.0]
+UPSTREAM_CGMRES_ABEAM_FINAL = [3.133007430951814e-06, 3.0000000000000333,
+                               -9.773049410721948e-10, -4.162803334006302e-07]
+UPSTREAM_CGMRES_ABEAM_MAX_ACCEL = 0.006209460869989636
+#: Default optimality error above which cgmres_nmpc corrects its solution.
+CGMRES_LIMIT = 0.1
+
+
+def _cgmres_within_limits(out, max_accel=1.0, max_steer=math.pi / 4):
+    """Every applied command respects the limits and the optimality error its bound."""
+    commands = np.abs(np.asarray(out["commands"]))
+    assert commands[:, 0].max() <= max_accel and commands[:, 1].max() <= max_steer
+    assert np.all(np.isfinite(out["trajectory"])) and np.all(np.isfinite(out["f_norm"]))
+    assert max(out["f_norm"]) <= out["max_f_norm"] <= CGMRES_LIMIT
+
+
 def test_cgmres_default_reaches_the_reference(tool_registry):
     out = tool_registry.invoke("path-tracking.cgmres_simulate", None, steps=1200,
                                record_every=1)
@@ -505,11 +537,77 @@ def test_cgmres_default_reaches_the_reference(tool_registry):
     assert traj[k + 1] == pytest.approx([x + 0.01 * v * math.cos(yaw), y + 0.01 * v * math.sin(yaw),
                                          yaw + 0.01 * v / 0.25 * math.sin(steer),
                                          v + 0.01 * accel])
-    # With the corrected solver the optimality residual is driven to ~0 and the
-    # converged inputs respect their limits (upstream's stalls at 0.07).
-    assert out["f_norm"][-1] < 5e-3 < 0.07
-    late = np.abs(np.asarray(out["commands"])[300:])
-    assert late[:, 0].max() <= 1.0 + 1e-2 and late[:, 1].max() <= math.pi / 4 + 1e-2
+    # The optimality error of the solution each command comes from stays below
+    # residual_limit from the very first step (upstream's own run peaks at 13.5
+    # and stalls at 0.07) and ends at ~0; the inputs never leave their limits
+    # (upstream's reach |u_1| = 1.96).
+    _cgmres_within_limits(out)
+    assert out["f_norm"][0] < 1e-3 and out["f_norm"][-1] < 1e-4
+    assert out["max_f_norm"] < UPSTREAM_CGMRES_STEP2_F / 100
+    # One cold start, a single correction, the vehicle is never set in motion again.
+    assert (out["restarts"], out["recoveries"], out["escapes"]) == (1, 1, 0)
+    # The solution itself (not only the clipped command) honours the limits.
+    final = np.asarray(out["final_solution"])
+    assert np.all(final[:, 2:] > 0.0)
+    assert final[:, 0] ** 2 + final[:, 2] ** 2 == pytest.approx(np.ones(10), abs=1e-4)
+    assert final[:, 1] ** 2 + final[:, 3] ** 2 == pytest.approx(np.full(10, (math.pi / 4) ** 2),
+                                                                 abs=1e-4)
+
+
+@pytest.mark.parametrize("distance", [3.0, 5.0, 10.0])
+@pytest.mark.parametrize("heading_deg", [0.0, 45.0, -90.0])
+def test_cgmres_default_converges_over_a_grid_of_starts(tool_registry, distance, heading_deg):
+    # At rest, `distance` from the reference, the heading off the line of sight
+    # by `heading_deg` (-90: the reference is exactly abeam, where F = 0 with
+    # zero inputs and the vehicle has to be set in motion by the escape probe).
+    out = tool_registry.invoke("path-tracking.cgmres_simulate", None, steps=1500,
+                               initial_state=[-distance, 0.0, math.radians(heading_deg), 0.0],
+                               position_tolerance=0.05, speed_tolerance=0.02, record_every=5)
+    assert out["ok"] and out["reached"] and out["reason"] == "ok"
+    assert out["position_error"] <= 0.05 and abs(out["final_state"][3]) <= 0.02
+    assert abs(out["final_state"][2]) <= 0.06
+    _cgmres_within_limits(out)
+    assert out["restarts"] == 1 and out["escapes"] == (1 if heading_deg == -90.0 else 0)
+
+
+def test_cgmres_default_survives_what_made_it_diverge(tool_registry):
+    sim = "path-tracking.cgmres_simulate"
+    # Upstream's solver blows up from this start (measured on upstream, see the
+    # constants); the port reports that at the same update ...
+    lost = tool_registry.invoke(sim, None, initial_state=CGMRES_LOST, steps=400,
+                                time_scale=10.0, **CGMRES_UPSTREAM)
+    assert not lost["ok"] and not lost["reached"] and "diverged" in lost["reason"]
+    assert lost["steps"] == UPSTREAM_CGMRES_LOST_FIRST_HUGE_STEP - 1
+    assert lost["reason"].startswith(f"step {UPSTREAM_CGMRES_LOST_FIRST_HUGE_STEP}:")
+    assert np.all(np.isfinite(lost["final_state"]))
+    assert np.abs(lost["final_solution"]).max() <= 1e3 < UPSTREAM_CGMRES_LOST_MAX_ACCEL
+    # ... and the default, which before its safeguards diverged here at step 123
+    # (inputs up to 17 m/s^2), now parks 0.17 m beside the reference.
+    out = tool_registry.invoke(sim, None, initial_state=CGMRES_LOST, steps=1500)
+    assert out["ok"] and out["steps"] == 1500
+    assert out["position_error"] < 0.2 < UPSTREAM_CGMRES_LOST_ERROR_400
+    assert abs(out["final_state"][3]) < 0.01 and abs(out["final_state"][2]) < 0.1
+    _cgmres_within_limits(out)
+    # Upstream's demo clock (ten times the plant's) made the default diverge at
+    # step 20 of the demo; it now ends where upstream's own run does.
+    fast = tool_registry.invoke(sim, None, steps=1499, time_scale=10.0)
+    assert fast["ok"] and fast["reached"]
+    assert fast["final_state"][:2] == pytest.approx(UPSTREAM_CGMRES_FINAL[:2], abs=5e-3)
+    _cgmres_within_limits(fast)
+    # Control periods, horizons and gains at which it used to diverge (after 4,
+    # 171, 14 and 58 steps), and a GMRES cycle shorter than the system.
+    for change in (dict(dt=0.05, steps=400), dict(horizon=40, steps=250),
+                   dict(horizon_time=8.0, steps=400), dict(zeta=200.0, steps=400),
+                   dict(max_iterations=10)):
+        varied = tool_registry.invoke(sim, None, **{"steps": 1200, **change})
+        assert varied["ok"] and varied["steps"] == change.get("steps", 1200), change
+        assert varied["reached"] or "steps" in change, change
+        _cgmres_within_limits(varied)
+    assert varied["reached"] and varied["position_error"] < 0.08
+    # From CGMRES_SIDEWAYS upstream ends 926 km away; the default arrives.
+    side = tool_registry.invoke(sim, None, initial_state=CGMRES_SIDEWAYS, steps=1500)
+    assert side["reached"] and side["position_error"] < 0.05 < UPSTREAM_CGMRES_SIDEWAYS_ERROR
+    assert np.abs(side["commands"]).max() <= 1.0 < UPSTREAM_CGMRES_SIDEWAYS_MAX_ACCEL
 
 
 def test_cgmres_step_tool_reproduces_simulate_and_tracks_a_reference(tool_registry):
@@ -524,7 +622,9 @@ def test_cgmres_step_tool_reproduces_simulate_and_tracks_a_reference(tool_regist
     for k in range(1, 201):
         out = tool_registry.invoke("path-tracking.cgmres_nmpc", None, state=state,
                                    time=k * 0.01, solution=solution, reference=reference)
-        assert out["ok"]
+        assert out["ok"] and out["f_norm"] <= CGMRES_LIMIT
+        assert out["recovery"] == ("cold_start" if k == 1 else "none")
+        assert abs(out["accel"]) <= 1.0 and abs(out["steer"]) <= math.pi / 4
         solution = out["solution"]
         x, y, yaw, v = state
         state = [x + 0.01 * math.cos(yaw) * v, y + 0.01 * math.sin(yaw) * v,
@@ -537,23 +637,76 @@ def test_cgmres_step_tool_reproduces_simulate_and_tracks_a_reference(tool_regist
         0.6 * math.dist(state[:2], reference[:2])
 
 
-def test_cgmres_clean_exits(tool_registry):
-    # Too short a run: a result, not an exception.
-    short = tool_registry.invoke("path-tracking.cgmres_simulate", None, steps=50)
-    assert short["ok"] and not short["reached"] and "not reached" in short["reason"]
-    assert short["steps"] == 50 and len(short["trajectory"]) == 6
-    # The continuation method has no globalisation; from this start it blows up.
-    lost = tool_registry.invoke("path-tracking.cgmres_simulate", None,
-                                initial_state=[5.0, -5.0, 3.0, 0.5], steps=400)
-    assert not lost["ok"] and not lost["reached"] and "diverged" in lost["reason"]
-    assert 0 < lost["steps"] < 400 and np.all(np.isfinite(lost["final_state"]))
-    assert np.all(np.abs(lost["final_solution"]) <= 1e3)
-    # The step tool reports the same thing and hands the old solution back.
+def test_cgmres_step_tool_restores_a_bad_solution(tool_registry):
+    step = "path-tracking.cgmres_nmpc"
+    # A cold start in the middle of a run (full horizon) solves the optimality condition.
+    cold = tool_registry.invoke(step, None, state=CGMRES_START, time=5.0)
+    assert cold["ok"] and cold["recovery"] == "cold_start" and cold["f_norm"] < 1e-3
+    assert cold["accel"] == pytest.approx(1.0, abs=1e-3)  # rolling backwards: brake hard
+    assert cold["steer"] == pytest.approx(math.pi / 4, abs=1e-3)
+    # Its solution is the one for the state a control period later.
+    x, y, yaw, v = CGMRES_START
+    moved = [x + 0.01 * math.cos(yaw) * v, y + 0.01 * math.sin(yaw) * v,
+             yaw + 0.01 * v / 0.25 * math.sin(cold["steer"]), v + 0.01 * cold["accel"]]
+    again = tool_registry.invoke(step, None, state=moved, time=5.01, solution=cold["solution"])
+    assert again["ok"] and again["recovery"] == "none" and again["f_norm"] < 0.02
+    # Far from optimal, on the wrong branch (a negative dummy input) or huge: each
+    # is brought back to the same command instead of being integrated on.
+    rows = np.asarray(cold["solution"])
+    off = rows * [0.2, 0.5, 1.0, 1.0, 1.0, 1.0]
+    flipped = rows * [1.0, 1.0, -1.0, 1.0, 1.0, 1.0]
     wild = [[900.0, 900.0, 1.0, 1.0, 50.0, 50.0]] * 10
-    out = tool_registry.invoke("path-tracking.cgmres_nmpc", None, state=CGMRES_START, time=5.0,
-                               solution=wild)
+    for bad in (off.tolist(), flipped.tolist(), wild):
+        out = tool_registry.invoke(step, None, state=CGMRES_START, time=5.0, solution=bad)
+        assert out["ok"] and out["recovery"] in ("newton", "descent", "cold_start")
+        assert out["f_norm"] <= CGMRES_LIMIT
+        assert [out["accel"], out["steer"]] == pytest.approx([cold["accel"], cold["steer"]],
+                                                             abs=1e-2)
+        assert np.all(np.asarray(out["solution"])[:, 2:] > 0.0)
+    assert tool_registry.invoke(step, None, state=CGMRES_START, time=5.0,
+                                solution=flipped.tolist())["recovery"] == "cold_start"
+    # Upstream's solver takes the same solution at face value and reports the wreck.
+    out = tool_registry.invoke(step, None, state=CGMRES_START, time=5.0, solution=wild,
+                               **CGMRES_UPSTREAM)
     assert not out["ok"] and out["accel"] == out["steer"] == 0.0
     assert out["solution"] == wild and "diverged" in out["reason"] and out["predicted"] == []
+
+
+def test_cgmres_clean_exits(tool_registry):
+    step, sim = "path-tracking.cgmres_nmpc", "path-tracking.cgmres_simulate"
+    # Too short a run: a result, not an exception.
+    short = tool_registry.invoke(sim, None, steps=50)
+    assert short["ok"] and not short["reached"] and "not reached" in short["reason"]
+    assert short["steps"] == 50 and len(short["trajectory"]) == 6
+    # At rest with the reference 3 m abeam, standing still satisfies the optimality
+    # condition and no probed manoeuvre is cheaper: the vehicle does not move
+    # (nor does upstream's) and that is "not reached", with zero commands.
+    stuck = tool_registry.invoke(sim, None, initial_state=CGMRES_ABEAM, steps=300)
+    assert stuck["ok"] and not stuck["reached"] and "not reached" in stuck["reason"]
+    assert stuck["position_error"] == pytest.approx(3.0, abs=1e-9)
+    assert np.abs(stuck["commands"]).max() < 1e-9 < UPSTREAM_CGMRES_ABEAM_MAX_ACCEL
+    same = tool_registry.invoke(sim, None, initial_state=CGMRES_ABEAM, steps=1499,
+                                time_scale=10.0, record_every=1499, **CGMRES_UPSTREAM)
+    assert same["final_state"] == pytest.approx(UPSTREAM_CGMRES_ABEAM_FINAL, abs=1e-6)
+    # No solution of the optimality condition: 10 km away the saturation is so
+    # deep that neither Newton nor the descent gets below residual_limit, and a
+    # state of 1e150 leaves the floats. A failure with a reason, zero command.
+    for state in ([1e4, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1e150]):
+        out = tool_registry.invoke(step, None, state=state, time=5.0)
+        assert not out["ok"] and out["accel"] == out["steer"] == 0.0
+        assert out["solution"] == [] and out["predicted"] == [] and not out["converged"]
+        assert out["f_norm"] == math.inf and "no solution" in out["reason"]
+    far = tool_registry.invoke(sim, None, initial_state=[1e4, 0.0, 0.0, 0.0], steps=50)
+    assert not far["ok"] and not far["reached"] and 0 < far["steps"] < 50
+    assert far["reason"] == f"step {far['steps'] + 1}: no solution of the optimality " \
+                            "condition was found at this state"
+    assert np.all(np.isfinite(far["final_state"])) and np.all(np.isfinite(far["commands"]))
+    assert np.abs(far["commands"]).max() <= 1.0 and far["max_f_norm"] <= CGMRES_LIMIT
+    assert len(far["trajectory"]) == len(far["commands"]) + 1
+    gone = tool_registry.invoke(sim, None, initial_state=[0.0, 0.0, 0.0, 1e150], steps=50)
+    assert not gone["ok"] and gone["steps"] == 0 and gone["reason"].startswith("step 1:")
+    assert gone["commands"] == [] and gone["final_solution"] == []
+    assert gone["trajectory"] == [[0.0, 0.0, 0.0, 1e150]]
 
 
 def test_cgmres_invalid_arguments_raise(tool_registry):
@@ -563,10 +716,15 @@ def test_cgmres_invalid_arguments_raise(tool_registry):
                 dict(solution=[[1.0] * 6] * 9), dict(solution=[[1.0] * 5] * 10),
                 dict(horizon=0), dict(dt=0.0), dict(wheelbase=0.0), dict(max_accel=-1.0),
                 dict(steer_gradient="tan"), dict(gmres_update="pinv"), dict(max_iterations=0),
-                dict(dummy_weights=[0.01])):
+                dict(dummy_weights=[0.01]), dict(dummy_weights=[0.01, 0.0]),
+                dict(residual_limit=0.0), dict(residual_limit=1e-4), dict(time_rate=0.0),
+                dict(terminal_weight=0.0), dict(zeta=math.inf),
+                dict(solution=[[1.0, 1.0, 1.0, 1.0, 0.0, math.nan]] * 10)):
         with pytest.raises(ValueError):
             tool_registry.invoke(step, None, **{**ok, **bad})
     for bad in (dict(steps=0), dict(record_every=0), dict(time_scale=0.0),
-                dict(initial_state=[0.0] * 5), dict(gmres_update="pinv")):
+                dict(initial_state=[0.0] * 5), dict(gmres_update="pinv"),
+                dict(initial_state=[0.0, 0.0, 0.0, math.inf]), dict(residual_limit=-1.0),
+                dict(terminal_weight=-1.0)):
         with pytest.raises(ValueError):
             tool_registry.invoke(sim, None, **bad)

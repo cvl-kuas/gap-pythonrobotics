@@ -75,24 +75,28 @@ class Rollout(TypedDict):
 
 
 class CgmresCommand(TypedDict):
-    ok: bool  # False iff the updated solution diverged (non-finite or huge); the command is then zero
-    accel: float  # acceleration to apply now [m/s^2] (0.0 when not ok)
-    steer: float  # steering input to apply now [rad]; yaw rate = v / wheelbase * sin(steer) (0.0 when not ok)
-    solution: list[list[float]]  # updated horizon, rows [accel, steer, dummy_accel, dummy_steer, mu_accel, mu_steer]; pass back as solution
-    f_norm: float  # norm of the optimality residual F after the update (0 = optimal and feasible)
-    iterations: int  # GMRES iterations used
-    converged: bool  # True iff GMRES met `threshold` before running out of iterations
+    ok: bool  # False iff no usable solution was found (or, in upstream mode, it diverged); the command is then zero
+    accel: float  # acceleration to apply now [m/s^2], within +-max_accel by default (0.0 when not ok)
+    steer: float  # steering input to apply now [rad], within +-max_steer by default; yaw rate = v / wheelbase * sin(steer) (0.0 when not ok)
+    solution: list[list[float]]  # horizon to pass back as solution, rows [accel, steer, dummy_accel, dummy_steer, mu_accel, mu_steer] (the input solution, or [], when not ok)
+    f_norm: float  # norm of the optimality residual F (0 = optimal and feasible) of the solution the command comes from, at `state`; <= residual_limit by default (inf when not ok)
+    iterations: int  # GMRES iterations used, recovery included
+    converged: bool  # True iff GMRES met `threshold` in the continuation solve
     horizon_dt: float  # prediction step [s] at this `time`: horizon_time * (1 - exp(-horizon_gain * time)) / horizon
     predicted: list[list[float]]  # predicted [[x, y, yaw, v], ...] over the horizon, current state first ([] when not ok)
+    recovery: str  # "none", or how the solution was re-established first: "cold_start", "newton", "descent" or "escape" (a parked vehicle set in motion)
     reason: str  # "ok", or why the update failed
 
 
 class CgmresRollout(TypedDict):
-    ok: bool  # False iff the controller diverged before `steps` steps were simulated
+    ok: bool  # False iff the controller failed before `steps` steps were simulated
     reached: bool  # True iff the final state is within the position and speed tolerances of the reference
     steps: int  # control steps actually simulated
     final_state: list[float]  # [x, y, yaw, v] after the last step
     final_solution: list[list[float]]  # controller solution after the last step (rows as path-tracking.cgmres_nmpc)
+    recoveries: int  # steps on which the solution had to be corrected by Newton or descent before predicting (0 in upstream mode)
+    escapes: int  # steps on which a parked vehicle was set in motion again because a manoeuvre was cheaper than staying
+    restarts: int  # steps on which it was rebuilt from the closed-form start, the first step included
     trajectory: list[list[float]]  # [[x, y, yaw, v], ...] every record_every steps, initial state first, final state last
     time: list[float]  # simulated time [s] of each trajectory row
     commands: list[list[float]]  # [[accel, steer], ...] applied from each trajectory row (one fewer than rows)
@@ -595,12 +599,19 @@ def simulate(
 
 def _cgmres_params(horizon, zeta, difference_step, horizon_time, horizon_gain, threshold,
                    max_iterations, wheelbase, max_accel, max_steer, dummy_weights,
-                   steer_gradient, gmres_update) -> dict:
+                   residual_limit, terminal_weight, steer_gradient, gmres_update) -> dict:
     if int(horizon) != horizon or horizon < 1:
         raise ValueError("horizon must be an integer >= 1")
     check_positive(zeta=zeta, difference_step=difference_step, horizon_time=horizon_time,
                    threshold=threshold, wheelbase=wheelbase, max_accel=max_accel,
-                   max_steer=max_steer)
+                   max_steer=max_steer, residual_limit=residual_limit,
+                   terminal_weight=terminal_weight)
+    numbers = (zeta, difference_step, horizon_time, horizon_gain, threshold, wheelbase,
+               max_accel, max_steer, residual_limit, terminal_weight)
+    if not all(math.isfinite(value) for value in numbers):
+        raise ValueError("the controller parameters must be finite")
+    if residual_limit < threshold:
+        raise ValueError("residual_limit must be >= threshold")
     if horizon_gain < 0:
         raise ValueError("horizon_gain must be >= 0")
     if max_iterations is not None and max_iterations < 1:
@@ -610,13 +621,17 @@ def _cgmres_params(horizon, zeta, difference_step, horizon_time, horizon_gain, t
     if gmres_update not in _cgmres.GMRES_UPDATES:
         raise ValueError(f"gmres_update must be one of {', '.join(_cgmres.GMRES_UPDATES)}")
     phi = as_state(dummy_weights, 2, "dummy_weights")
+    if gmres_update == "exact" and min(phi) <= 0:
+        raise ValueError("dummy_weights must be > 0")
     return dict(horizon=int(horizon), zeta=float(zeta), difference_step=float(difference_step),
                 horizon_time=float(horizon_time), horizon_gain=float(horizon_gain),
                 threshold=float(threshold),
                 max_iterations=None if max_iterations is None else int(max_iterations),
                 wheelbase=float(wheelbase), max_accel=float(max_accel),
                 max_steer=float(max_steer), phi_accel=phi[0], phi_steer=phi[1],
-                steer_gradient=steer_gradient, gmres_update=gmres_update)
+                residual_limit=float(residual_limit),
+                terminal_weight=float(terminal_weight), steer_gradient=steer_gradient,
+                gmres_update=gmres_update)
 
 
 @tool(name="path-tracking.cgmres_nmpc",
@@ -639,23 +654,32 @@ def cgmres_nmpc(
     max_accel: float = 1.0,
     max_steer: float = math.pi / 4,
     dummy_weights: list[float] = (0.01, 0.01),
+    time_rate: float = 1.0,
+    residual_limit: float = 0.1,
+    terminal_weight: float = 1.0,
     steer_gradient: str = "exact",
     gmres_update: str = "exact",
 ) -> CgmresCommand:
     """One continuation/GMRES update of a nonlinear MPC for the model
     ``x' = v cos(yaw)``, ``y' = v sin(yaw)``, ``yaw' = v / wheelbase * sin(steer)``,
-    ``v' = accel``; the cost is ``0.5 |x_N - reference|^2`` at the end of the
-    horizon plus ``0.5 (accel^2 + steer^2)`` along it.
+    ``v' = accel``; the cost is ``0.5 terminal_weight |x_N - reference|^2`` at
+    the end of the horizon plus ``0.5 (accel^2 + steer^2)`` along it.
+
+    By default the command is the first stage of a solution whose optimality
+    error at ``state`` is at most ``residual_limit`` (the incoming solution,
+    corrected if necessary), clipped to the limits, and the solution handed
+    back is that one predicted ``dt`` ahead.
 
     Args:
         state: Measured ``[x, y, yaw, v]`` [m, m, rad, m/s].
-        time: Time since the controller was started [s] (> 0 to have any
-            look-ahead); it only sets the horizon length, which grows from 0
-            to ``horizon_time``.
+        time: Time since the controller was started [s]; it only sets the
+            horizon length, which grows from 0 to ``horizon_time``.
         solution: ``solution`` of the previous call: ``horizon`` rows
             ``[accel, steer, dummy_accel, dummy_steer, mu_accel, mu_steer]``.
-            ``None`` on the first call starts from upstream's guess (inputs
-            and dummies 1, multipliers 0).
+            ``None`` on the first call: the optimality condition is then
+            solved from the closed-form solution for a zero-length horizon
+            (``gmres_update="upstream"``: upstream's guess, inputs and
+            dummies 1, multipliers 0).
         reference: Target ``[x, y, yaw, v]`` [m, m, rad, m/s]; yaw is not
             wrapped, so give it on the same turn as the state's.
         dt: Control period [s] over which the solution is advanced.
@@ -667,47 +691,80 @@ def cgmres_nmpc(
             ``zeta * dt <= 1`` is advisable.
         difference_step: Forward-difference tick [s] of the Jacobian-vector
             products.
-        threshold: GMRES residual norm at which the linear solve stops.
-        max_iterations: GMRES iteration cap; default ``6 * horizon`` (the
-            size of the system).
+        threshold: GMRES residual norm at which the linear solve stops, and
+            the optimality error a correction aims for.
+        max_iterations: GMRES iterations per cycle; default ``6 * horizon``
+            (the size of the system, i.e. full GMRES). Smaller values
+            restart (default) or truncate (``gmres_update="upstream"``).
         wheelbase: Wheel base [m].
         max_accel: Limit on ``|accel|`` [m/s^2].
         max_steer: Limit on ``|steer|`` [rad].
         dummy_weights: Small linear rewards ``[accel, steer]`` on the dummy
-            inputs that keep them positive.
+            inputs that keep them positive (> 0).
+        time_rate: Seconds of ``time`` per second of real time (1 unless the
+            controller clock is scaled); used to predict the growth of the
+            horizon. Ignored by ``gmres_update="upstream"``.
+        residual_limit: Optimality error ``|F|`` of the incoming solution at
+            ``state`` above which it is corrected (Newton, then a descent
+            on the cost, then a cold start) before predicting. Ignored by
+            ``gmres_update="upstream"``.
+        terminal_weight: Weight of the terminal state error against the
+            inputs (upstream: 1). With 1 the vehicle parks beside the
+            reference, mostly within 0.5 m, because the remaining error is
+            worth less than the inputs that would remove it; 10 brings most
+            starts within 0.1 m at the price of more corrections.
         steer_gradient: ``"exact"``, or ``"upstream"`` for PythonRobotics'
             ``cos(steer)**2`` in dH/d(steer).
-        gmres_update: ``"exact"`` (GMRES from a zero guess), or
-            ``"upstream"`` for PythonRobotics' update rule.
+        gmres_update: ``"exact"`` (safeguarded C/GMRES), or ``"upstream"``
+            for PythonRobotics' solver: its start, its update rule and no
+            safeguards.
     """
     st = as_state(state)
     ref = as_state(reference, 4, "reference")
-    check_positive(dt=dt)
+    check_positive(dt=dt, time_rate=time_rate)
     if not (math.isfinite(time) and time >= 0):
         raise ValueError("time must be >= 0")
+    if not (math.isfinite(dt) and math.isfinite(time_rate)):
+        raise ValueError("dt and time_rate must be finite")
     params = _cgmres_params(horizon, zeta, difference_step, horizon_time, horizon_gain,
                             threshold, max_iterations, wheelbase, max_accel, max_steer,
-                            dummy_weights, steer_gradient, gmres_update)
+                            dummy_weights, residual_limit, terminal_weight, steer_gradient,
+                            gmres_update)
     n = params.pop("horizon")
-    if solution is None:
-        sol = _cgmres.initial_solution(n)
-    else:
+    limit = params.pop("residual_limit")
+    sol = None
+    if solution is not None:
         sol = np.asarray(solution, dtype=float)
         if sol.shape != (n, _cgmres.STAGE) or not np.all(np.isfinite(sol)):
             raise ValueError(f"solution must be {n} finite rows of {_cgmres.STAGE} numbers")
-    new, f_norm, iterations, converged, horizon_dt = _cgmres.cgmres_step(
-        st, ref, sol, float(time), dt=float(dt), **params)
-    if not (_cgmres.is_sane(new) and math.isfinite(f_norm)):
-        return {"ok": False, "accel": 0.0, "steer": 0.0, "solution": sol.tolist(),
+    given = [] if sol is None else sol.tolist()
+    if gmres_update == "upstream":
+        if sol is None:
+            sol = _cgmres.initial_solution(n)
+        new, f_norm, iterations, converged, horizon_dt = _cgmres.cgmres_step(
+            st, ref, sol, float(time), dt=float(dt), **params)
+        current, recovery, reason = new, "none", "ok"
+        command = [float(new[0, 0]), float(new[0, 1])]
+        if not (_cgmres.is_sane(new) and math.isfinite(f_norm)):
+            new, given = None, sol.tolist()
+            reason = "the solution diverged; restart with solution=None"
+    else:
+        del params["gmres_update"]
+        new, command, current, f_norm, iterations, converged, horizon_dt, recovery, reason = \
+            _cgmres.robust_step(st, ref, sol, float(time), horizon=n, dt=float(dt),
+                                time_rate=float(time_rate), residual_limit=limit, **params)
+    if new is None:
+        return {"ok": False, "accel": 0.0, "steer": 0.0, "solution": given,
                 "f_norm": float("inf"), "iterations": int(iterations), "converged": False,
-                "horizon_dt": horizon_dt, "predicted": [],
-                "reason": "the solution diverged; restart with solution=None"}
-    predicted = _cgmres.predict(st, new[:, 0].tolist(), new[:, 1].tolist(), horizon_dt,
+                "horizon_dt": horizon_dt, "predicted": [], "recovery": recovery,
+                "reason": reason}
+    predicted = _cgmres.predict(st, current[:, 0].tolist(), current[:, 1].tolist(), horizon_dt,
                                 params["wheelbase"])
-    return {"ok": True, "accel": float(new[0, 0]), "steer": float(new[0, 1]),
+    return {"ok": True, "accel": command[0], "steer": command[1],
             "solution": new.tolist(), "f_norm": f_norm, "iterations": int(iterations),
             "converged": bool(converged), "horizon_dt": horizon_dt,
-            "predicted": [list(row) for row in zip(*predicted, strict=True)], "reason": "ok"}
+            "predicted": [list(row) for row in zip(*predicted, strict=True)],
+            "recovery": recovery, "reason": "ok"}
 
 
 @tool(name="path-tracking.cgmres_simulate",
@@ -733,14 +790,17 @@ def cgmres_simulate(
     max_accel: float = 1.0,
     max_steer: float = math.pi / 4,
     dummy_weights: list[float] = (0.01, 0.01),
+    residual_limit: float = 0.1,
+    terminal_weight: float = 1.0,
     steer_gradient: str = "exact",
     gmres_update: str = "exact",
 ) -> CgmresRollout:
-    """Run ``path-tracking.cgmres_nmpc`` in closed loop from its initial solution.
+    """Run ``path-tracking.cgmres_nmpc`` in closed loop from a cold start.
 
     Each step updates the controller at time ``k * dt * time_scale``
-    (``k = 1, 2, ...``) and applies its first input to the model for ``dt``.
-    The rollout always runs ``steps`` steps unless the controller diverges.
+    (``k = 1, 2, ...``, with ``time_rate = time_scale``) and applies its
+    command to the model for ``dt``. The rollout always runs ``steps`` steps
+    unless the controller fails.
 
     Args:
         initial_state: ``[x, y, yaw, v]`` [m, m, rad, m/s]; default: the
@@ -762,11 +822,15 @@ def cgmres_simulate(
         zeta: Stabilisation gain [1/s].
         difference_step: Forward-difference tick [s].
         threshold: GMRES residual norm at which the linear solve stops.
-        max_iterations: GMRES iteration cap; default ``6 * horizon``.
+        max_iterations: GMRES iterations per cycle; default ``6 * horizon``.
         wheelbase: Wheel base [m].
         max_accel: Limit on ``|accel|`` [m/s^2].
         max_steer: Limit on ``|steer|`` [rad].
         dummy_weights: Rewards ``[accel, steer]`` on the dummy inputs.
+        residual_limit: Optimality error above which the solution is
+            corrected (see ``cgmres_nmpc``).
+        terminal_weight: Weight of the terminal state error (see
+            ``cgmres_nmpc``).
         steer_gradient: ``"exact"`` or ``"upstream"`` (see ``cgmres_nmpc``).
         gmres_update: ``"exact"`` or ``"upstream"`` (see ``cgmres_nmpc``).
     """
@@ -774,11 +838,15 @@ def cgmres_simulate(
     ref = as_state(reference, 4, "reference")
     check_positive(dt=dt, time_scale=time_scale, steps=steps, record_every=record_every,
                    position_tolerance=position_tolerance, speed_tolerance=speed_tolerance)
+    if not (math.isfinite(dt) and math.isfinite(time_scale)):
+        raise ValueError("dt and time_scale must be finite")
     params = _cgmres_params(horizon, zeta, difference_step, horizon_time, horizon_gain,
                             threshold, max_iterations, wheelbase, max_accel, max_steer,
-                            dummy_weights, steer_gradient, gmres_update)
-    states, commands, f_norms, solution, ok = _cgmres.simulate(
+                            dummy_weights, residual_limit, terminal_weight, steer_gradient,
+                            gmres_update)
+    states, commands, f_norms, solution, why, counts = _cgmres.simulate(
         st, ref, int(steps), float(dt), float(time_scale), params)
+    ok = why == "ok"
     done = len(commands)
     every = int(record_every)
     keep = list(range(0, done, every))
@@ -787,14 +855,16 @@ def cgmres_simulate(
     reached = bool(ok and position_error <= position_tolerance
                    and abs(final[3] - ref[3]) <= speed_tolerance)
     if not ok:
-        reason = f"the controller diverged at step {done + 1}"
+        reason = f"step {done + 1}: {why}"
     elif not reached:
         reason = "the reference was not reached within the tolerances after the last step"
     else:
         reason = "ok"
     rows = keep + [done] if done else [0]
-    return {"ok": bool(ok), "reached": reached, "steps": done, "final_state": final,
-            "final_solution": solution.tolist(),
+    return {"ok": ok, "reached": reached, "steps": done, "final_state": final,
+            "final_solution": [] if solution is None else solution.tolist(),
+            "recoveries": counts["newton"] + counts["descent"], "escapes": counts["escape"],
+            "restarts": counts["cold_start"],
             "trajectory": [[float(a) for a in states[i]] for i in rows],
             "time": [i * float(dt) for i in rows],
             "commands": [commands[i] for i in keep],

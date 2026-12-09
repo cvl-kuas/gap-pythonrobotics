@@ -92,17 +92,18 @@ while not done:
     t += 0.01
     out = ctx.tool("path-tracking.cgmres_nmpc", state=[x, y, yaw, v], time=t,
                    solution=solution, reference=[0.0, 0.0, 0.0, 0.0], dt=0.01)
-    # {"ok": True, "accel": 1.0, "steer": 1.14, "solution": [[...6] x 10],
-    #  "f_norm": 2.36, "iterations": 13, "converged": True, "horizon_dt": 0.0015,
-    #  "predicted": [[x, y, yaw, v] x 11], "reason": "ok"}
+    # {"ok": True, "accel": 0.98, "steer": 0.785, "solution": [[...6] x 10],
+    #  "f_norm": 1e-05, "iterations": 53, "converged": True, "horizon_dt": 0.0015,
+    #  "predicted": [[x, y, yaw, v] x 11], "recovery": "cold_start", "reason": "ok"}
     if not out["ok"]:
-        break                                   # diverged: stop, restart with solution=None
+        break                                   # no solution at this state: stop
     solution = out["solution"]
     apply(out["accel"], out["steer"])
 
 out = ctx.tool("path-tracking.cgmres_simulate", initial_state=[-4.5, -2.5, 0.785, -1.0])
-# {"ok", "reached", "steps", "final_state", "final_solution", "trajectory",
-#  "time", "commands", "f_norm", "max_f_norm", "position_error", "reason"}
+# {"ok", "reached", "steps", "final_state", "final_solution", "recoveries",
+#  "escapes", "restarts", "trajectory", "time", "commands", "f_norm",
+#  "max_f_norm", "position_error", "reason"}
 ```
 
 ## When to use
@@ -119,7 +120,8 @@ out = ctx.tool("path-tracking.cgmres_simulate", initial_state=[-4.5, -2.5, 0.785
   hits) without a global path.
 - `cgmres_nmpc` to regulate a small car to a state (position, heading and
   speed together) at a 100 Hz rate without a QP solver: one update is a few
-  dozen model rollouts. Check the start with `cgmres_simulate` first.
+  dozen model rollouts. Check with `cgmres_simulate` where it parks from
+  your start (see Gotchas).
 - `simulate` to compare controllers or validate gains on a path before
   commanding hardware.
 
@@ -130,9 +132,10 @@ out = ctx.tool("path-tracking.cgmres_simulate", initial_state=[-4.5, -2.5, 0.785
 - Manipulator trajectory tracking or anything not planar.
 - High-speed driving where tyre slip matters: every law here assumes the
   kinematic (no-slip) bicycle or unicycle.
-- `cgmres_nmpc` for following a path, around obstacles, or from an arbitrary
-  far-away start: it only knows a terminal state and can diverge (see
-  Gotchas). Use `mpc_speed_steer` or `move_to_pose` there.
+- `cgmres_nmpc` for following a path, around obstacles, for parking to
+  better than a few decimetres, or from hundreds of metres away: it only
+  knows a terminal state and trades the last of the error against input
+  effort (see Gotchas). Use `mpc_speed_steer` or `move_to_pose` there.
 - `dynamic_window` as a global planner: it is greedy and gets trapped in
   concave obstacles.
 
@@ -182,35 +185,68 @@ out = ctx.tool("path-tracking.cgmres_simulate", initial_state=[-4.5, -2.5, 0.785
   true signed lateral error where upstream feeds the squared distance, so
   it matches upstream only approximately; pure pursuit has no reverse mode.
 - `cgmres_nmpc` **must be called every `dt`** (default 0.01 s) with the
-  `solution` of the previous call; it advances that solution by `dt`, it does
-  not re-optimise from scratch. `time` is the time since the first call and
-  only sets the horizon, which grows from zero: the first commands come from
-  the initial guess (`accel` and `steer` about 1), not from an optimum.
-- `cgmres_nmpc` is a continuation method without any globalisation. From
-  some starts (for example `[5, -5, 3, 0.5]` to the origin) the solution
-  blows up; that is reported as `ok: False` with a zero command and the
-  previous solution (the rollout stops with `ok: False`) once a value leaves
-  `±1e3` — commands shortly before that are already unusable, so watch
-  `f_norm`: it should decay (in the demo about 0.15 after 1 s, below 0.01
-  after 9 s); a growing `f_norm` means trouble. It also settles
-  a few centimetres and degrees off the reference (the input cost against a
-  terminal-only state cost), and has no state cost along the horizon.
+  `solution` of the previous call and the measured state. By default the
+  command is the first stage of a solution of the optimality condition at
+  that state (`f_norm <= residual_limit`, 0.1), clipped to the limits, and
+  `solution` is that solution predicted `dt` ahead: `[accel, steer]` is
+  therefore not `solution[0][:2]`. `time` is the time since the first call
+  and only sets the horizon, which grows from zero; pass `time_rate` if that
+  clock does not run in real time.
+- `cgmres_nmpc` safeguards (default `gmres_update="exact"`): the first call
+  solves the optimality condition instead of guessing (`recovery:
+  "cold_start"`); an update never removes more than 90 % of a dummy input or
+  multiplier; a solution whose optimality error at the measured state exceeds
+  `residual_limit` is corrected by Newton (`"newton"`), then by a descent on
+  the cost (`"descent"`), then from a cold start, before it is predicted on.
+  Measured on upstream's demo start: `dt` 0.002–0.05 s, `horizon` 3–40,
+  `horizon_time` 0.5–8 s, `zeta` 10–200 and `time_scale` 0.5–20 all run to
+  the end with `max_f_norm <= 0.1` and every command inside the limits
+  (before: divergence at `dt >= 0.02`, `horizon = 40`, `horizon_time = 8`,
+  `zeta = 200`, `time_scale >= 10`); with `horizon <= 5` or
+  `horizon_time = 0.5` it parks 0.10–0.34 m off. Over 288 starts 1–10 m from the
+  reference (4 bearings x 6 headings x speeds 0, ±1 m/s, 30 s each) none
+  fails (before: 88 diverged).
+- `cgmres_nmpc` **parks beside the reference, not on it.** The cost is
+  upstream's `0.5 |x_N - ref|^2 + 0.5 ∫(accel² + steer²)`: once the vehicle
+  stands with the reference abeam, removing the rest costs more input than
+  it is worth, and `ok` stays `True`. Of those 288 starts 166 end within
+  0.1 m, 236 within 0.25 m, 274 within 0.5 m, 286 within 1 m (speed
+  below 1 mm/s); from 20 m it parks 0.16–0.28 m off. `terminal_weight=10`
+  gives 266 / 278 / 282 / 284 at 7 times as many corrections. What is left
+  beyond 0.5 m are starts 1 m from the reference (they end 0.6–1 m off) and,
+  with weight 1, the two at rest 3 m abeam. Check `position_error`, not
+  only `ok`.
+- `cgmres_nmpc` at rest with the reference exactly abeam satisfies the
+  optimality condition with zero inputs (steering does nothing at
+  standstill). A parked vehicle is therefore compared with go-and-stop
+  manoeuvres and set in motion when one is cheaper (`recovery: "escape"`);
+  that works from `[0, 5, 0, 0]` and `[0, 10, 0, 0]` but no probed manoeuvre
+  is cheaper from `[0, 3, 0, 0]` or `[0, 1, 0, 0]`, which never move
+  (upstream's controller does not either).
+  Parked on the reference this probe costs 32 extra rollouts per call.
+- `cgmres_nmpc` returns `ok: False` (zero command, `reason`) only when no
+  solution of the optimality condition is found: measured from 1 km away
+  after 2.8 s and from 10 km after 0.15 s (the inputs saturate so deeply
+  that the dummy inputs vanish), or for a non-finite problem (a speed of
+  1e150). From 100 m it was still running without failure after 30 s.
 - `cgmres_nmpc` limits (`max_accel`, `max_steer`) are equality constraints
-  with dummy inputs that hold only once `f_norm` is small; in the first
-  steps `steer` overshoots `max_steer` (1.14 rad in the demo). Clip the
-  command yourself if the actuator needs it. `steer` is the model's input in
-  `yaw' = v / wheelbase * sin(steer)`, not a bicycle `tan` steering angle.
-- `cgmres_nmpc` corrects two upstream bugs by default: `cos(steer)**2`
-  where the derivative of `sin(steer)` is `cos(steer)`
-  (`steer_gradient="upstream"`), and a GMRES update that uses one Krylov
-  column too few and the previous iteration's coefficients, which leaves the
-  optimality residual at about 0.07 instead of driving it to zero
-  (`gmres_update="upstream"`). With both set to `"upstream"` and
-  `cgmres_simulate(time_scale=10)` (upstream's demo runs the controller clock
-  ten times faster than its 0.01 s plant step) the port reproduces
-  PythonRobotics; the corrected solver is tuned for `time_scale=1` and
-  diverges on the demo at `time_scale=10`.
+  with dummy inputs, exact only when `f_norm` is 0; the returned command is
+  clipped to them (the clip is bounded by `sqrt(max² + f_norm) - max`).
+  `steer` is the
+  model's input in `yaw' = v / wheelbase * sin(steer)`, not a bicycle `tan`
+  steering angle.
+- `cgmres_nmpc` upstream modes: `steer_gradient="upstream"` keeps
+  `cos(steer)**2` where the derivative of `sin(steer)` is `cos(steer)`;
+  `gmres_update="upstream"` is PythonRobotics' whole solver — its start
+  (inputs and dummies 1, multipliers 0), its GMRES update (one Krylov column
+  too few, the previous iteration's coefficients; the optimality error stalls
+  at 0.07) and no safeguards: the command is `solution[0][:2]`, unclipped
+  (1.96 m/s² in the demo), and a solution leaving `±1e3` is `ok: False`.
+  With both set and `cgmres_simulate(time_scale=10)` (upstream's demo runs
+  the controller clock ten times faster than its 0.01 s plant step) the port
+  reproduces PythonRobotics, including its blow-up from
+  `[5, -5, 3, 0.5]` at step 15, where the default now parks 0.17 m off.
 - `cgmres_simulate` always runs `steps` steps (no early stop, as upstream)
-  and keeps every `record_every`-th row; `reached` only judges the final
-  state. The terminal yaw error is not wrapped: give `reference` yaw on the
-  same turn as the state's.
+  and keeps every `record_every`-th row (`max_f_norm` covers all of them);
+  `reached` only judges the final state. The terminal yaw error is not
+  wrapped: give `reference` yaw on the same turn as the state's.
