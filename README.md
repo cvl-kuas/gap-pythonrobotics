@@ -68,6 +68,12 @@ PythonRobotics の全ディレクトリ（`PathPlanning`、`PathTracking`、`Loc
 | `localization.ekf_step` | `jacobian` | `"exact"` | `"upstream"` |
 | `sampling-planning.lqr_planner` / `lqr_rrt_star` | `riccati` | `"matrix"` | `"upstream"` |
 | `sampling-planning.rrt_dubins` ほか | `yaw_check` | `"wrapped"` | `"upstream"` |
+| `sampling-planning.batch_informed_rrt_star` | `variant` | `"bit_star"` | `"upstream"` |
+| `sampling-planning.lqr_rrt_star` | `variant` | `"checked"` | `"upstream"` |
+| `sampling-planning.closed_loop_rrt_star` | `candidates` | `"all"` | `"upstream"` |
+| `trajectory-generation.frenet_optimal` | `sampling` / `collision_check` | `"closed"` / `"segment"` | `"upstream"` |
+| `path-tracking.cgmres_nmpc` | `steer_gradient` / `gmres_update` | `"exact"` | `"upstream"` |
+| `dynamics-control.quadrotor_*` | `formulas` | 傾き補正つき | `"upstream"` |
 
 どちらを既定にするかは精度を実測して決めています（例：EKF SLAM は 100 シード × 3 条件で教科書式が同等以上、`ekf_step` は 60 シードすべてで厳密ヤコビアンのほうが位置 RMSE が小さい）。詳細と、その他の意図的な差分は各バンドルの `SKILL.md` の Gotchas にあります。
 
@@ -78,7 +84,7 @@ PythonRobotics の全ディレクトリ（`PathPlanning`、`PathTracking`、`Loc
 ```bash
 gap skills new <name> --kind tool --registry gap-pythonrobotics   # 雛形
 gap skills check --skills .     # 形式チェック（全バンドル PASS）
-pytest tests -q                 # CPU のみ、30秒ほど
+pytest tests -q                 # CPU のみ、1分ほど
 ruff check .
 ```
 
