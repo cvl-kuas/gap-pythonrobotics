@@ -25,6 +25,9 @@ from upstream, each selectable:
   chamfer transform); here the obstacle term is the Euclidean distance.
 - With ``start == goal`` upstream returns the goal alone; in connected mode
   the walk covers the map and comes back.
+- In connected mode the walk does not step onto the goal while reachable
+  cells are left; upstream's walk can, and then stops with those cells
+  uncovered.
 - A start that cannot reach the goal, or a blocked start/goal, is reported
   instead of producing ``[start, goal]``.
 """
@@ -157,6 +160,11 @@ def wavefront(t: np.ndarray, start, goal, backtracking="connected"):
 
     Always steps to the unvisited neighbour with the largest transform value
     (so the goal, value 0, is left for last). Returns the list of cells.
+
+    With ``backtracking="connected"`` the goal is not entered while another
+    reachable cell is unvisited: in upstream's walk a dead end next to the goal
+    (or a backtrack to a cell whose only unvisited neighbour is the goal) ends
+    the coverage with cells left over.
     """
     if backtracking not in ("connected", "upstream"):
         raise ValueError('backtracking must be "connected" or "upstream"')
@@ -167,6 +175,7 @@ def wavefront(t: np.ndarray, start, goal, backtracking="connected"):
     tm = t.tolist()
     order = _search_order(start, goal)
     visited = np.zeros(t.shape, dtype=bool)
+    left = int(np.count_nonzero(reachable)) - (1 if reachable[goal] else 0)
 
     visits = []  # upstream's path: first visits only
     path = []  # what is returned: `visits` plus connecting cells
@@ -176,6 +185,8 @@ def wavefront(t: np.ndarray, start, goal, backtracking="connected"):
             break
         visits.append(current)
         path.append(current)
+        if not visited[current] and current != goal:
+            left -= 1
         visited[current] = True
 
         best, best_t = None, -math.inf
@@ -183,6 +194,8 @@ def wavefront(t: np.ndarray, start, goal, backtracking="connected"):
             ci, cj = visits[-1 - back]
             for di, dj in order:
                 ni, nj = ci + di, cj + dj
+                if connected and left > 0 and (ni, nj) == goal:
+                    continue  # the goal comes last: entering it ends the walk
                 if 0 <= ni < n_rows and 0 <= nj < n_cols and not visited[ni, nj] \
                         and reachable[ni, nj] and tm[ni][nj] > best_t:
                     best, best_t = (ni, nj), tm[ni][nj]

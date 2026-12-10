@@ -2,6 +2,7 @@
 
 import math
 
+import numpy as np
 import pytest
 
 SEARCH_TOOLS = [
@@ -105,6 +106,49 @@ def test_blocked_or_outside_endpoints(tool_registry):
     assert not out["found"] and "goal" in out["reason"]
     out = tool_registry.invoke("grid-planning.a_star", None, start=[1.0, 1.0], goal=[20.0, 5.0], **kw)
     assert not out["found"] and "outside" in out["reason"]
+
+
+def _theta_scenes():
+    """Random 20 m boxes with 25 scattered obstacle points (seeded)."""
+    walls = ([[x, 0.0] for x in range(21)] + [[x, 20.0] for x in range(21)]
+             + [[0.0, y] for y in range(21)] + [[20.0, y] for y in range(21)])
+    for seed in range(12):
+        rng = np.random.default_rng(seed)
+        yield (rng.random((25, 2)) * 18 + 1).round(1).tolist() + walls
+
+
+def _cells_crossed(path):
+    pts = np.concatenate([np.linspace(a, b, 2000) for a, b in
+                          zip(path[:-1], path[1:], strict=True)])
+    return {tuple(c) for c in np.floor(pts + 0.5).astype(int).tolist()}
+
+
+def test_theta_star_supercover_never_crosses_an_occupied_cell(tool_registry):
+    # Found in gap-mobile's 3D port: the Bresenham line of sight skips cells the
+    # segment crosses, so a shortcut can cut through an occupied (inflated) cell.
+    # Upstream's check stays the default; "supercover" closes the gap.
+    cut_default = checked = 0
+    for obs in _theta_scenes():
+        kw = dict(start=[2.0, 2.0], goal=[18.0, 18.0], obstacles=obs, resolution=1.0,
+                  robot_radius=0.8)
+        occupied = {(x, y) for x in range(21) for y in range(21)
+                    if min(math.hypot(x - ox, y - oy) for ox, oy in obs) <= 0.8}
+        out = tool_registry.invoke("grid-planning.theta_star", None, **kw)
+        if not out["found"]:
+            continue
+        checked += 1
+        cut_default += bool(_cells_crossed(out["path"]) & occupied)
+        sc = tool_registry.invoke("grid-planning.theta_star", None, line_of_sight="supercover",
+                                  **kw)
+        assert sc["found"]
+        assert not _cells_crossed(sc["path"]) & occupied
+        astar = tool_registry.invoke("grid-planning.a_star", None, **kw)
+        assert sc["length"] <= astar["length"] + 1e-9
+    assert checked >= 8
+    assert cut_default > 0  # upstream's line of sight does clip occupied cells
+    with pytest.raises(ValueError):
+        tool_registry.invoke("grid-planning.theta_star", None, start=[0, 0], goal=[1, 1],
+                             obstacles=[[5, 5]], line_of_sight="dda")
 
 
 def test_empty_map_needs_bounds_and_plans_straight(tool_registry):

@@ -39,6 +39,9 @@ Differences from upstream:
   dropped, so the transition always fires. By default a guard whose key is
   missing from the context blocks the transition;
   ``missing_guard="upstream"`` lets it pass.
+- Problem messages number transitions by their position in the definition,
+  also after an entry that was rejected; a transition rejected for its guard
+  or action still counts for reachability.
 - ``plantuml`` returns the diagram text (and the PlantUML server encoding of
   it) but never contacts the server or draws anything.
 """
@@ -104,6 +107,8 @@ def analyse(definition) -> dict:
         problems.append(_problem("malformed", "'transitions' must be a list"))
         raw_transitions = []
     transitions = []
+    numbers: list[int] = []  # definition index of each kept transition, for messages
+    edges: list[tuple] = []  # (source, target) of every well-formed entry, for reachability
     for i, raw in enumerate(raw_transitions):
         where = f"transition {i}"
         if not isinstance(raw, dict):
@@ -113,6 +118,7 @@ def analyse(definition) -> dict:
         if bad:
             problems.append(_problem("malformed", f"{where}: missing or non-string {', '.join(bad)}"))
             continue
+        edges.append((raw["source"], raw["target"]))
         guard, action = raw.get("guard"), raw.get("action")
         if guard is not None:
             issues = _conditions.check(guard, f"{where} guard")
@@ -130,6 +136,7 @@ def analyse(definition) -> dict:
                     "unknown_state", f"{where}: {end} {raw[end]!r} is not a declared state"))
         transitions.append({"source": raw["source"], "event": raw["event"],
                             "target": raw["target"], "guard": guard, "action": action})
+        numbers.append(i)
 
     initial = definition.get("initial")
     if not isinstance(initial, str) or not initial:
@@ -143,7 +150,7 @@ def analyse(definition) -> dict:
             initial = None
 
     seen: dict = {}
-    for i, t in enumerate(transitions):
+    for i, t in zip(numbers, transitions, strict=True):
         pair = (t["source"], t["event"])
         if pair in seen:
             problems.append(_problem(
@@ -161,8 +168,10 @@ def analyse(definition) -> dict:
             if state in reachable:
                 continue
             reachable.append(state)
-            frontier += [t["target"] for t in transitions
-                         if t["source"] == state and t["target"] in states]
+            # Entries rejected above (bad guard or action) still count as edges,
+            # so one bad guard does not also report everything behind it.
+            frontier += [target for source, target in edges
+                         if source == state and target in states]
         for state in states:
             if state not in reachable:
                 problems.append(_problem(

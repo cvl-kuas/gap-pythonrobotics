@@ -22,8 +22,13 @@ semi-implicit Euler) is upstream's. Deliberate deviations:
   first row is the state after one step (labelled ``t = 0``).
 - The number of basis functions is an argument (upstream: fixed at 10).
 - A demonstration that starts and ends at the same value in some dimension
-  raises ``ValueError`` (upstream divides by zero and returns non-finite
-  weights).
+  raises ``ValueError`` with upstream's scaling (upstream divides by zero and
+  returns non-finite weights).
+- ``scaling="none"`` (not upstream) leaves the forcing term unscaled by
+  ``goal - start``, so such demonstrations (a motion that returns to its
+  start value in one dimension) can be learnt. The learnt shape is replayed
+  at its demonstrated size; moving the goal adds the spring-damper's smooth
+  response to the goal change on top of it.
 """
 
 from __future__ import annotations
@@ -41,8 +46,18 @@ def _basis(phase, n_basis: int) -> np.ndarray:
     return phi / phi.sum(axis=1, keepdims=True)
 
 
-def fit(demonstration, duration: float, n_basis: int, K: float, B: float, dt):
+SCALINGS = ("goal_start", "none")
+
+
+def _check_scaling(scaling):
+    if scaling not in SCALINGS:
+        raise ValueError(f"scaling must be one of {SCALINGS}")
+
+
+def fit(demonstration, duration: float, n_basis: int, K: float, B: float, dt,
+        scaling: str = "goal_start"):
     """Upstream ``find_basis_functions_weights`` → ``(weights (D, n_basis), dt)``."""
+    _check_scaling(scaling)
     data = np.asarray(demonstration, dtype=float)
     if data.ndim != 2 or data.shape[0] < 3 or data.shape[1] < 1:
         raise ValueError("demonstration must be a list of at least 3 [x, y, ...] samples")
@@ -60,21 +75,26 @@ def fit(demonstration, duration: float, n_basis: int, K: float, B: float, dt):
     elif not dt > 0.0:
         raise ValueError("dt must be positive")
     q0, g = data[0], data[-1]
-    if np.any(g == q0):
+    if scaling == "goal_start" and np.any(g == q0):
         raise ValueError("demonstration must start and end at different values in every "
-                         "dimension (the forcing term is scaled by goal - start)")
+                         "dimension (the forcing term is scaled by goal - start); "
+                         'use scaling="none"')
 
     qd = np.vstack([np.diff(data, axis=0) / dt, np.zeros((1, data.shape[1]))])
     qdd = np.diff(np.vstack([np.zeros((1, data.shape[1])), qd]), axis=0) / dt
     q = q0 + np.vstack([np.zeros((1, data.shape[1])), np.cumsum(qd[:-1] * dt, axis=0)])
-    f = (qdd * duration ** 2 - K * (g - q) + B * qd * duration) / (g - q0)
+    f = qdd * duration ** 2 - K * (g - q) + B * qd * duration
+    if scaling == "goal_start":
+        f = f / (g - q0)
     phi = _basis(np.arange(n) * dt / duration, n_basis)
     weights = np.linalg.lstsq(phi, f, rcond=None)[0].T
     return weights, float(dt)
 
 
-def rollout(weights, start, goal, duration: float, dt: float, n_steps, K: float, B: float):
+def rollout(weights, start, goal, duration: float, dt: float, n_steps, K: float, B: float,
+            scaling: str = "goal_start"):
     """Upstream ``recreate_trajectory`` → ``(time (n+1,), positions (n+1, D))``."""
+    _check_scaling(scaling)
     w = np.asarray(weights, dtype=float)
     if w.ndim != 2 or w.shape[1] < 2 or not np.all(np.isfinite(w)):
         raise ValueError("weights must be a finite [dimension][n_basis] table with n_basis >= 2")
@@ -97,12 +117,13 @@ def rollout(weights, start, goal, duration: float, dt: float, n_steps, K: float,
     forcing[active] = _basis(time[active] / duration, w.shape[1]) @ w.T
 
     T = duration
+    scale = (g - q0) if scaling == "goal_start" else np.ones_like(q0)
     q, qd = q0.copy(), np.zeros_like(q0)
     positions = np.empty((n_steps + 1, len(q0)))
     positions[0] = q0
     with np.errstate(over="ignore", invalid="ignore"):
         for k in range(n_steps):
-            qdd = K * (g - q) / T ** 2 - B * qd / T + (g - q0) * forcing[k] / T ** 2
+            qdd = K * (g - q) / T ** 2 - B * qd / T + scale * forcing[k] / T ** 2
             qd = qd + qdd * dt
             q = q + qd * dt
             positions[k + 1] = q

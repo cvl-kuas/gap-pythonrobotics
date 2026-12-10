@@ -13,6 +13,12 @@ between the two implied landmark positions, and Gauss-Newton iterates on the
 stacked poses with the first pose softly anchored (identity added to its
 block of ``H``), stopping when ``dx·dx < tolerance``. Differences:
 
+- ``anchor="fixed"`` (not upstream) keeps the first pose exactly in place
+  by leaving its block out of the solve. Upstream's soft anchor (the
+  default, ``"soft"``) is a unit prior against thousands of edges of
+  information ``1/σ²``; the edges do not change when the whole graph is
+  moved or turned, so that gauge is hardly held and the graph can turn
+  about the first pose by tens of degrees.
 - Poses are rows ``[x, y, yaw]`` (upstream: a ``3×T`` array); observations
   are rows whose first two columns are range and bearing and whose *last*
   column is the landmark id, so both ``[range, bearing, id]`` and upstream's
@@ -84,8 +90,14 @@ def _linearise(x, edges, sigma):
     return err, omega, cost
 
 
-def graph_slam(poses, observations, max_iter, sigma_x, sigma_y, sigma_yaw, tolerance):
+ANCHORS = ("soft", "fixed")
+
+
+def graph_slam(poses, observations, max_iter, sigma_x, sigma_y, sigma_yaw, tolerance,
+               anchor="soft"):
     """Returns ``(poses T×3, iterations, cost_history, final_cost, n_edges, converged, reason)``."""
+    if anchor not in ANCHORS:
+        raise ValueError(f"anchor must be one of {ANCHORS}")
     x = np.array(poses, dtype=float)
     if x.ndim != 2 or x.shape[1] != 3 or len(x) == 0 or not np.all(np.isfinite(x)):
         raise ValueError("poses must be a non-empty list of finite [x, y, yaw]")
@@ -134,9 +146,14 @@ def graph_slam(poses, observations, max_iter, sigma_x, sigma_y, sigma_yaw, toler
         np.add.at(b2, t1, np.einsum("nij,nj->ni", ja_t @ omega, err))
         np.add.at(b2, t2, np.einsum("nij,nj->ni", jb_t @ omega, err))
         h = h4.transpose(0, 2, 1, 3).reshape(3 * nt, 3 * nt)
-        h[0:3, 0:3] += np.eye(3)  # fix the origin
         try:
-            dx = -np.linalg.solve(h, b2.ravel())
+            if anchor == "soft":
+                h[0:3, 0:3] += np.eye(3)  # upstream's soft anchor on the first pose
+                dx = -np.linalg.solve(h, b2.ravel())
+            else:  # the first pose is held: solve for the others only
+                dx = np.zeros(3 * nt)
+                if nt > 1:
+                    dx[3:] = -np.linalg.solve(h[3:, 3:], b2.ravel()[3:])
         except np.linalg.LinAlgError:
             dx = None
         if dx is None or not np.all(np.isfinite(dx)):

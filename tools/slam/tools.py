@@ -201,10 +201,11 @@ def init_particles(
 
 
 def _fastslam_step(version, particles, u, observations, dt, motion_noise_std,
-              observation_noise_std, resample_threshold, seed) -> FastSlamState:
+              observation_noise_std, resample_threshold, seed,
+              proposal="upstream") -> FastSlamState:
     out, pose, landmarks, n_eff, resampled = _fs.fastslam_step(
         particles, u, observations, dt, motion_noise_std, observation_noise_std,
-        resample_threshold, seed, version)
+        resample_threshold, seed, version, proposal)
     return {"particles": out, "pose": pose, "landmarks": landmarks,
             "n_eff": float(n_eff), "resampled": resampled}
 
@@ -258,15 +259,23 @@ def fastslam2_step(
     observation_noise_std: list[float] = _FAST_OBSERVATION_STD,
     resample_threshold: float = 1.0 / 1.5,
     seed: int | None = None,
+    proposal_covariance: str = "upstream",
 ) -> FastSlamState:
     """FastSLAM 2.0, one time step; arguments as for ``slam.fastslam1_step``.
 
     After each landmark update the particle pose moves to the mean of the
     proposal that also accounts for the observation, and the particle's
     ``pose_cov`` shrinks accordingly.
+
+    Args:
+        proposal_covariance: ``"upstream"`` (PythonRobotics): ``pose_cov`` is
+            carried from step to step and only ever shrinks, so after a few
+            steps the proposal stops moving the poses and 2.0 behaves like
+            1.0. ``"motion"``: textbook FastSLAM 2.0; the proposal restarts
+            each step from the motion noise and the pose is drawn from it.
     """
     return _fastslam_step(2, particles, u, observations, dt, motion_noise_std,
-                     observation_noise_std, resample_threshold, seed)
+                     observation_noise_std, resample_threshold, seed, proposal_covariance)
 
 
 @tool(name="slam.graph_slam",
@@ -280,12 +289,13 @@ def graph_slam(
     sigma_y: float = 0.1,
     sigma_yaw: float = _DEG,
     tolerance: float = 1.0e-5,
+    anchor: str = "soft",
 ) -> GraphSlamResult:
     """Graph-based SLAM by Gauss-Newton over the whole trajectory.
 
     Args:
         poses: Dead-reckoning trajectory ``[[x, y, yaw], ...]`` ([m], [rad]);
-            the initial guess. The first pose is the (soft) anchor.
+            the initial guess. The first pose is the anchor.
         observations: One entry per pose: ``[[range, bearing, landmark_id],
             ...]`` ([m], [rad] relative to the heading), or ``[]`` / null
             when nothing was seen. Only the first two and the last column are
@@ -296,9 +306,13 @@ def graph_slam(
         sigma_yaw: Std [rad] of the third (unused) sighting component; only
             its relative size matters. Default 1 degree.
         tolerance: Stop when the squared norm of the update is below this.
+        anchor: ``"soft"`` (upstream): a unit prior on the first pose, which
+            barely holds the graph against its many edges, so the whole
+            trajectory can turn about the first pose. ``"fixed"``: the first
+            pose is held exactly; use it unless you need upstream's numbers.
     """
     x, iterations, costs, final_cost, n_edges, converged, reason = _graph.graph_slam(
-        poses, observations, max_iter, sigma_x, sigma_y, sigma_yaw, tolerance)
+        poses, observations, max_iter, sigma_x, sigma_y, sigma_yaw, tolerance, anchor)
     return {"poses": x.tolist(), "iterations": iterations, "cost_history": costs,
             "final_cost": final_cost, "n_edges": n_edges, "converged": converged,
             "reason": reason}

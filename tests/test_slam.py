@@ -532,6 +532,33 @@ def test_fastslam2_pulls_particles_towards_the_observation(tool_registry):
     assert residual["slam.fastslam2_step"] < 0.5 * residual["slam.fastslam1_step"]
 
 
+def test_fastslam2_textbook_proposal_beats_upstream(tool_registry):
+    """Found in gap-mobile's 3D port: upstream's proposal covariance only shrinks
+    (trace 0.58 -> 0.004 here), so the proposal stops moving the poses; the
+    textbook proposal (proposal_covariance="motion") halves the error."""
+    dt = 0.2
+    landmarks, steps = _fastslam_sim(n_steps=200, dt=dt, seed=1)
+    result = {}
+    for proposal in ("upstream", "motion"):
+        ps = tool_registry.invoke("slam.init_particles", None, n_particles=30)["particles"]
+        errors, n_eff = [], []
+        for k, (truth, _, u, z) in enumerate(steps):
+            out = tool_registry.invoke("slam.fastslam2_step", None, particles=ps, u=u,
+                                       observations=z, dt=dt, seed=100 + k,
+                                       proposal_covariance=proposal)
+            ps = out["particles"]
+            errors.append(math.dist(out["pose"][:2], truth[:2]))
+            n_eff.append(out["n_eff"])
+        result[proposal] = (math.sqrt(np.mean(np.square(errors))), np.mean(n_eff),
+                            np.trace(ps[0]["pose_cov"]))
+    assert result["upstream"][2] < 0.01  # the upstream proposal has faded out
+    assert result["motion"][0] < 0.6 * result["upstream"][0]
+    assert result["motion"][1] > result["upstream"][1]
+    with pytest.raises(ValueError):
+        tool_registry.invoke("slam.fastslam2_step", None, particles=ps, u=[1.0, 0.1],
+                             observations=[], proposal_covariance="prior")
+
+
 @pytest.mark.parametrize("name", FASTSLAM_TOOLS)
 def test_fastslam_rejects_malformed_input(tool_registry, name):
     ps = tool_registry.invoke("slam.init_particles", None, n_particles=3)["particles"]
@@ -567,6 +594,42 @@ def test_graph_slam_matches_upstream(tool_registry):
     # Physically: lower cost and closer to the truth than dead reckoning.
     assert out["final_cost"] <= out["cost_history"][-1] < 0.02 * out["cost_history"][0]
     assert _position_rmse(out["poses"], truth) < 0.7 * _position_rmse(dead_reckoning, truth)
+
+
+def test_graph_slam_fixed_anchor_stops_gauge_drift(tool_registry):
+    # Found in gap-mobile's 3D port: upstream's unit prior on the first pose
+    # barely holds the graph against its edges, so the whole trajectory turns
+    # about the first pose (here by 0.49 rad, 5.3 m mean error against 2.4 m of
+    # dead reckoning).
+    r = np.random.default_rng(0)
+    lms = np.array([[10.0, -2.0], [15.0, 10.0], [3.0, 15.0], [-5.0, 20.0], [-8.0, 8.0],
+                    [0.0, 5.0]])
+    xt, xd = np.zeros(3), np.zeros(3)
+    truth, poses, obs = [], [], []
+    for _ in range(40):
+        un = np.array([1.0, 0.1]) + r.normal(size=2) * [0.2, math.radians(5)]
+        xt = xt + np.array([math.cos(xt[2]), math.sin(xt[2]), 0.1])
+        xd = xd + np.array([un[0] * math.cos(xd[2]), un[0] * math.sin(xd[2]), un[1]])
+        zs = []
+        for i, lm in enumerate(lms):
+            d = lm - xt[:2]
+            zs.append([float(np.linalg.norm(d)) + 0.2 * r.normal(),
+                       math.atan2(d[1], d[0]) - xt[2] + math.radians(1) * r.normal(), i])
+        truth.append(xt.copy())
+        poses.append(xd.tolist())
+        obs.append(zs)
+    poses[0] = truth[0].tolist()
+    err = lambda o: np.linalg.norm(np.asarray(o["poses"])[:, :2] - np.asarray(truth)[:, :2],  # noqa: E731
+                                   axis=1).mean()
+    soft = tool_registry.invoke("slam.graph_slam", None, poses=poses, observations=obs)
+    fixed = tool_registry.invoke("slam.graph_slam", None, poses=poses, observations=obs,
+                                 anchor="fixed")
+    assert fixed["converged"] and fixed["poses"][0] == pytest.approx(poses[0])
+    assert err(fixed) < 1.0
+    assert abs(soft["poses"][0][2]) > 0.3 and err(soft) > 3 * err(fixed)
+    with pytest.raises(ValueError):
+        tool_registry.invoke("slam.graph_slam", None, poses=poses, observations=obs,
+                             anchor="loose")
 
 
 def test_graph_slam_accepts_upstream_four_column_rows(tool_registry):

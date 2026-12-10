@@ -80,7 +80,7 @@ class NDTMap(TypedDict):
 class PlaneNormal(TypedDict):
     found: bool  # True iff a plane with enough inliers was found
     normal: list[float]  # unit normal [nx, ny, nz] (sign is arbitrary); [] when not found
-    center: list[float]  # [x, y, z] point on the plane (centroid of the input) [m]
+    center: list[float]  # [x, y, z] point on the plane [m]: centroid of the input ("ransac", "triangle") or of the inliers ("ransac_sample")
     inlier_ratio: float  # fraction of points within inlier_distance of the plane (best seen when not found)
     iterations: int  # RANSAC iterations used (0 for method "triangle")
     reason: str  # "ok", or why no normal was returned
@@ -335,8 +335,12 @@ def normal_vector_estimation(
 
     Args:
         points: ``[[x, y, z], ...]`` points [m]; exactly 3 for ``"triangle"``.
-        method: ``"ransac"`` fits one dominant plane through the centroid;
-            ``"triangle"`` returns the normal of the triangle ``p1, p2, p3``.
+        method: ``"ransac"`` (upstream) fits one dominant plane through the
+            centroid of all points, so clutter on one side of the plane can
+            make it fail or tilt; ``"ransac_sample"`` is standard RANSAC (each
+            candidate passes through its own three points) and reports the
+            inliers' centroid as ``center``; ``"triangle"`` returns the normal
+            of the triangle ``p1, p2, p3``.
         inlier_ratio_threshold: RANSAC stops at the first plane whose inlier
             fraction exceeds this.
         inlier_distance: Point-to-plane distance [m] that counts as an inlier.
@@ -354,16 +358,17 @@ def normal_vector_estimation(
                     "iterations": 0, "reason": "the three points are collinear"}
         return {"found": True, "normal": normal.tolist(), "center": centre,
                 "inlier_ratio": 1.0, "iterations": 0, "reason": "ok"}
-    if method != "ransac":
-        raise ValueError('method must be "ransac" or "triangle"')
-    _, normal, ratio, iterations = _clouds.ransac_plane(
-        pts, inlier_ratio_threshold, inlier_distance, probability, seed)
+    if method not in ("ransac", "ransac_sample"):
+        raise ValueError('method must be "ransac", "ransac_sample" or "triangle"')
+    through, normal, ratio, iterations = _clouds.ransac_plane(
+        pts, inlier_ratio_threshold, inlier_distance, probability, seed,
+        anchor="centroid" if method == "ransac" else "sample")
     if normal is None:
         return {"found": False, "normal": [], "center": centre, "inlier_ratio": ratio,
                 "iterations": iterations,
                 "reason": f"no plane reached the inlier ratio threshold in {iterations} iterations"}
-    return {"found": True, "normal": normal.tolist(), "center": centre, "inlier_ratio": ratio,
-            "iterations": iterations, "reason": "ok"}
+    return {"found": True, "normal": normal.tolist(), "center": through.tolist(),
+            "inlier_ratio": ratio, "iterations": iterations, "reason": "ok"}
 
 
 @tool(name="mapping.point_cloud_sampling",

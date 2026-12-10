@@ -301,6 +301,28 @@ def test_wavefront_world_coordinates_and_return_tour(tool_registry):
     assert xs.min() == 10.0 and xs.max() == 12.5 and ys.min() == 20.0 and ys.max() == 21.5
 
 
+@pytest.mark.parametrize("distance_type", ["chessboard", "euclidean"])
+@pytest.mark.parametrize("seed", [0, 1, 2, 5])
+def test_wavefront_covers_every_reachable_cell(tool_registry, seed, distance_type):
+    # Regression (found in gap-mobile's 3D port): the walk could step onto the
+    # goal from a dead end next to it, or backtrack to a cell whose only
+    # unvisited neighbour was the goal, and stop with reachable cells left.
+    from scipy import ndimage
+
+    rng = np.random.default_rng(seed)
+    occupied = rng.random((20, 20)) < 0.25
+    occupied[0, 0] = occupied[19, 0] = False
+    labels, _ = ndimage.label(~occupied, structure=np.ones((3, 3)))
+    assert labels[0, 0] == labels[19, 0]
+    occupied |= labels != labels[0, 0]  # keep one 8-connected free region
+    out = tool_registry.invoke(WAVEFRONT, None, grid=occupied.astype(float), start=[0, 0],
+                               goal=[19, 0], distance_type=distance_type)
+    assert out["found"]
+    assert out["n_covered"] == out["n_free"], (out["n_covered"], out["n_free"])
+    assert out["cells"][-1] == [19, 0]
+    assert max(_chebyshev_steps(out["cells"])) == 1
+
+
 def test_wavefront_reports_partial_coverage(tool_registry):
     grid = np.zeros((7, 3))
     grid[3, :] = 1.0  # a wall splits the map; the far side cannot be covered
