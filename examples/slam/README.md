@@ -31,13 +31,13 @@ for u, z in zip(controls, sightings):            # u = [v, yaw_rate], z = [[rang
 | `fastslam1_step`（100 粒子） | ランドマーク ID が必要 | 0.15 m |
 | `fastslam2_step`（100 粒子、既定） | 同上 | 0.37 m |
 | `fastslam2_step(proposal_covariance="motion")` | 同上 | 0.68 m |
-| `graph_slam`（2 秒おきの 25 姿勢を一括） | ID が必要、オフライン | 既定で 2.26 m、`anchor="fixed"` で 0.22 m |
+| `graph_slam`（2 秒おきの 25 姿勢を一括） | ID が必要、オフライン | 既定（`anchor="fixed"`）で 0.22 m、上流の `anchor="soft"` で 2.26 m |
 | （推測航法） | なし | 4.05 m |
 
 - 地図の最大のずれは `ekf_slam_step` 0.26 m、`fastslam1_step` 0.18 m、`fastslam2_step` 既定 0.55 m、`"motion"` 0.97 m でした。左図の地図は `ekf_slam_step`、`fastslam1_step`、`fastslam2_step` の `"motion"` のものです。
 - 雑音の既定値は上流デモのもので大きめです（FastSLAM は距離 3 m、EKF SLAM は方位 0.5 rad）。ここでは `motion_noise_std` と `observation_noise_std` をシミュレーションに合わせて渡しています。
 - この走行では `fastslam1_step` が最も良く、`fastslam2_step` は既定・`"motion"` とも誤差が大きくなりました。乱数種で順位は入れ替わります（下の「FastSLAM 2.0 の提案分布」を参照）。
-- `graph_slam` は既定のままだと誤差が 2.26 m 残ります（推測航法は 4.05 m）。理由と対処は「Graph SLAM」の節にあります。
+- `graph_slam` は既定（`anchor="fixed"`）で 0.22 m です（推測航法は 4.05 m）。上流と同じ `anchor="soft"` では 2.26 m 残ります。理由は「Graph SLAM」の節にあります。
 
 ### EKF SLAM：地図が育つ様子
 
@@ -81,9 +81,9 @@ for u, z in zip(controls, sightings):            # u = [v, yaw_rate], z = [[rang
 
 推測航法の姿勢列と、各姿勢での観測を一括で渡します。同じランドマークを見た姿勢の組が辺になり（ここでは 25 姿勢で 411 辺）、ガウス・ニュートン法でコストが 60298 から 484 に下がります。
 
-**`anchor` の選び方**：既定の `anchor="soft"`（上流と同じ）は最初の姿勢を弱く押さえるだけです。経路の形は正しく求まりますが、全体が最初の姿勢のまわりに回ることがあります。この走行では最初の姿勢の方位が入力から 9.1 deg 動き、位置 RMSE は 2.26 m でした（灰色の点線）。`anchor="fixed"` は最初の姿勢を入力のまま固定します。同じ入力で方位のずれは 0 deg、位置 RMSE は 0.22 m になり、反復も 10 回から 5 回に減りました（緑）。最終コストはどちらも 484 で、違いは全体の向きだけです。
+**`anchor` の選び方**：既定の `anchor="fixed"` は最初の姿勢を入力のまま固定します。上流と同じ `anchor="soft"` は最初の姿勢を弱く押さえるだけです。経路の形は正しく求まりますが、全体が最初の姿勢のまわりに回ることがあります。この走行では最初の姿勢の方位が入力から 9.1 deg 動き、位置 RMSE は 2.26 m でした（灰色の点線）。既定の `"fixed"` では、同じ入力で方位のずれは 0 deg、位置 RMSE は 0.22 m になり、反復も 10 回から 5 回に減りました（緑）。最終コストはどちらも 484 で、違いは全体の向きだけです。
 
-- 最初の姿勢を地図座標の基準として信頼できるなら `anchor="fixed"` を使います。上流の数値を再現したいときだけ既定のままにします。
+- 最初の姿勢は地図座標の基準として扱われ、動きません。上流の数値を再現したいときだけ `anchor="soft"` を指定します。
 - どの姿勢も、共有するランドマークを通じて最初の姿勢につながっている必要があります。つながっていないと `converged: False` と理由が返ります。
 
 ## 既定の共分散予測と `"upstream"`：`ekf_slam_step(covariance_prediction=...)`

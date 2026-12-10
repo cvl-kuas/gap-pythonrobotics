@@ -10,12 +10,12 @@ Copyright (c) 2016 - now Atsushi Sakai and other contributors (MIT).
 Same maths as upstream's ``graph_based_slam``: every pair of time steps that
 saw the same landmark contributes an edge whose error is the disagreement
 between the two implied landmark positions, and Gauss-Newton iterates on the
-stacked poses with the first pose softly anchored (identity added to its
-block of ``H``), stopping when ``dx·dx < tolerance``. Differences:
+stacked poses, stopping when ``dx·dx < tolerance``. Differences:
 
-- ``anchor="fixed"`` (not upstream) keeps the first pose exactly in place
-  by leaving its block out of the solve. Upstream's soft anchor (the
-  default, ``"soft"``) is a unit prior against thousands of edges of
+- ``anchor="fixed"`` (the default, not upstream) keeps the first pose
+  exactly in place by leaving its block out of the solve. Upstream's soft
+  anchor (``"soft"``: identity added to the first pose's block of ``H``)
+  is a unit prior against thousands of edges of
   information ``1/σ²``; the edges do not change when the whole graph is
   moved or turned, so that gauge is hardly held and the graph can turn
   about the first pose by tens of degrees.
@@ -94,7 +94,7 @@ ANCHORS = ("soft", "fixed")
 
 
 def graph_slam(poses, observations, max_iter, sigma_x, sigma_y, sigma_yaw, tolerance,
-               anchor="soft"):
+               anchor="fixed"):
     """Returns ``(poses T×3, iterations, cost_history, final_cost, n_edges, converged, reason)``."""
     if anchor not in ANCHORS:
         raise ValueError(f"anchor must be one of {ANCHORS}")

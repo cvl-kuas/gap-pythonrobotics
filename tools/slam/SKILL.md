@@ -155,12 +155,14 @@ g = ctx.tool("slam.graph_slam",
   so after a few steps the proposal stops moving the poses and 2.0 behaves
   like 1.0. Pass `proposal_covariance="motion"` for the textbook proposal
   (restart from the motion noise every step, sample the pose from the
-  proposal); on the tests' 200-step run it cut the position RMSE from 0.57 m
-  to 0.27 m.
-- `graph_slam` softly anchors the first pose by default (upstream). The
-  unit prior barely holds the graph, which can turn about the first pose by
-  tens of degrees and end worse than dead reckoning; pass `anchor="fixed"`
-  to hold the first pose exactly. Every pose must be linked to
+  proposal); over the tests' five 200-step runs it cut the mean position
+  RMSE from 1.02 m to 0.51 m (0.57 m to 0.35 m on the first run; the gain
+  varies from run to run, and upstream's proposal won one of the five).
+- `graph_slam` holds the first pose exactly by default (`anchor="fixed"`,
+  not upstream). Upstream only anchors it softly: the unit prior barely
+  holds the graph, which can turn about the first pose by tens of degrees
+  and end worse than dead reckoning. Pass `anchor="soft"` only to
+  reproduce upstream's numbers. Every pose must be linked to
   it through shared landmarks, otherwise the result is
   `converged: False`. Poses are not otherwise tied to odometry, so the
   dead-reckoning input is only the initial guess.

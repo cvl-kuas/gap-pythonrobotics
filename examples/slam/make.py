@@ -131,7 +131,7 @@ def drive_all(steps=500, seed=0, frames=40, stride=20):
     run["fs2m"], run["fs2m_neff"], _, run["fs2m_out"], run["fs2m_resampled"] = run_fastslam(
         2, controls, sightings, proposal_covariance="motion")
     # Graph SLAM is a batch smoother: every 20th pose (2 s) of the recorded drive,
-    # with the default soft anchor and with the first pose held fixed.
+    # with upstream's soft anchor and with the first pose held fixed (the default).
     sub = list(range(0, steps, stride))
     run["sub"] = sub
     for anchor in ("soft", "fixed"):
@@ -253,10 +253,10 @@ def fig_comparison(run):
                 label=f"{name} (RMSE {rmse(run[key], truth):.2f} m)")
     ts = t[sub]
     ax.plot(ts, err(run["graph_soft"], truth[sub]), "o:", color=ex.GREY, ms=4, lw=1,
-            label=f"graph_slam (default) (RMSE {rmse(run['graph_soft'], truth[sub]):.2f} m)")
+            label=f'graph_slam, anchor="soft" (RMSE '
+                  f"{rmse(run['graph_soft'], truth[sub]):.2f} m)")
     ax.plot(ts, err(run["graph_fixed"], truth[sub]), "o-", color=ex.GREEN, ms=4, lw=1,
-            label=f'graph_slam, anchor="fixed" (RMSE '
-                  f"{rmse(run['graph_fixed'], truth[sub]):.2f} m)")
+            label=f"graph_slam (default) (RMSE {rmse(run['graph_fixed'], truth[sub]):.2f} m)")
     ax.set_yscale("log")
     ax.set_ylim(0.002, 60)
     ax.set_xlabel("time [s]")
@@ -325,7 +325,7 @@ def fig_graph_slam(run):
               f"pose yaw moved {drift:.2f} deg, position "
               f"{math.dist(poses[0, :2], dead[sub[0], :2]):.4f} m")
         ax.plot(poses[:, 0], poses[:, 1], "o", ls=ls, color=color, ms=3, lw=1.2,
-                label=f'anchor="{anchor}"{" (default)" if anchor == "soft" else ""}: '
+                label=f'anchor="{anchor}"{" (default)" if anchor == "fixed" else " (upstream)"}: '
                       f"{rmse(poses, truth[sub]):.2f} m, first yaw moved {drift:.1f} deg")
         axes[1].plot(range(len(g["cost_history"])), g["cost_history"], "o", ls=ls, color=color,
                      label=f'anchor="{anchor}": {g["iterations"]} iterations, '

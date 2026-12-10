@@ -289,7 +289,7 @@ def graph_slam(
     sigma_y: float = 0.1,
     sigma_yaw: float = _DEG,
     tolerance: float = 1.0e-5,
-    anchor: str = "soft",
+    anchor: str = "fixed",
 ) -> GraphSlamResult:
     """Graph-based SLAM by Gauss-Newton over the whole trajectory.
 
@@ -306,10 +306,11 @@ def graph_slam(
         sigma_yaw: Std [rad] of the third (unused) sighting component; only
             its relative size matters. Default 1 degree.
         tolerance: Stop when the squared norm of the update is below this.
-        anchor: ``"soft"`` (upstream): a unit prior on the first pose, which
+        anchor: ``"fixed"`` (default): the first pose is held exactly.
+            ``"soft"`` (upstream): a unit prior on the first pose, which
             barely holds the graph against its many edges, so the whole
-            trajectory can turn about the first pose. ``"fixed"``: the first
-            pose is held exactly; use it unless you need upstream's numbers.
+            trajectory can turn about the first pose; use it only to
+            reproduce upstream's numbers.
     """
     x, iterations, costs, final_cost, n_edges, converged, reason = _graph.graph_slam(
         poses, observations, max_iter, sigma_x, sigma_y, sigma_yaw, tolerance, anchor)

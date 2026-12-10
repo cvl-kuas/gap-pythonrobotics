@@ -535,25 +535,34 @@ def test_fastslam2_pulls_particles_towards_the_observation(tool_registry):
 def test_fastslam2_textbook_proposal_beats_upstream(tool_registry):
     """Found in gap-mobile's 3D port: upstream's proposal covariance only shrinks
     (trace 0.58 -> 0.004 here), so the proposal stops moving the poses; the
-    textbook proposal (proposal_covariance="motion") halves the error."""
+    textbook proposal (proposal_covariance="motion") halves the error.
+
+    One run is not enough to see it: the ratio of the two errors ranges from
+    0.26 to 1.97 over these five runs, so the means are compared (measured:
+    1.02 m upstream, 0.51 m motion)."""
     dt = 0.2
-    landmarks, steps = _fastslam_sim(n_steps=200, dt=dt, seed=1)
-    result = {}
-    for proposal in ("upstream", "motion"):
-        ps = tool_registry.invoke("slam.init_particles", None, n_particles=30)["particles"]
-        errors, n_eff = [], []
-        for k, (truth, _, u, z) in enumerate(steps):
-            out = tool_registry.invoke("slam.fastslam2_step", None, particles=ps, u=u,
-                                       observations=z, dt=dt, seed=100 + k,
-                                       proposal_covariance=proposal)
-            ps = out["particles"]
-            errors.append(math.dist(out["pose"][:2], truth[:2]))
-            n_eff.append(out["n_eff"])
-        result[proposal] = (math.sqrt(np.mean(np.square(errors))), np.mean(n_eff),
-                            np.trace(ps[0]["pose_cov"]))
-    assert result["upstream"][2] < 0.01  # the upstream proposal has faded out
-    assert result["motion"][0] < 0.6 * result["upstream"][0]
-    assert result["motion"][1] > result["upstream"][1]
+    rmse = {"upstream": [], "motion": []}
+    for run in range(1, 6):
+        _, steps = _fastslam_sim(n_steps=200, dt=dt, seed=run)
+        for proposal in ("upstream", "motion"):
+            ps = tool_registry.invoke("slam.init_particles", None, n_particles=30)["particles"]
+            errors, n_eff = [], []
+            for k, (truth, _, u, z) in enumerate(steps):
+                out = tool_registry.invoke("slam.fastslam2_step", None, particles=ps, u=u,
+                                           observations=z, dt=dt, seed=100 * run + k,
+                                           proposal_covariance=proposal)
+                ps = out["particles"]
+                errors.append(math.dist(out["pose"][:2], truth[:2]))
+                n_eff.append(out["n_eff"])
+            rmse[proposal].append(math.sqrt(np.mean(np.square(errors))))
+            if proposal == "upstream":
+                assert np.trace(ps[0]["pose_cov"]) < 0.01  # the proposal has faded out
+                upstream_n_eff = np.mean(n_eff)
+            else:
+                assert np.mean(n_eff) > upstream_n_eff
+    assert rmse["upstream"][0] == pytest.approx(0.572, abs=0.01)
+    assert rmse["motion"][0] == pytest.approx(0.352, abs=0.01)
+    assert np.mean(rmse["motion"]) < 0.6 * np.mean(rmse["upstream"])
     with pytest.raises(ValueError):
         tool_registry.invoke("slam.fastslam2_step", None, particles=ps, u=[1.0, 0.1],
                              observations=[], proposal_covariance="prior")
@@ -584,7 +593,7 @@ def test_fastslam_rejects_malformed_input(tool_registry, name):
 def test_graph_slam_matches_upstream(tool_registry):
     truth, dead_reckoning, observations = _graph_scenario()
     out = tool_registry.invoke("slam.graph_slam", None, poses=dead_reckoning,
-                               observations=observations)
+                               observations=observations, anchor="soft")
     assert out["converged"] and out["reason"] == "ok"
     assert out["iterations"] == len(UPSTREAM_GRAPH_COSTS) == 4 and out["n_edges"] == 950
     assert out["cost_history"] == pytest.approx(UPSTREAM_GRAPH_COSTS, rel=1e-8)
@@ -621,9 +630,11 @@ def test_graph_slam_fixed_anchor_stops_gauge_drift(tool_registry):
     poses[0] = truth[0].tolist()
     err = lambda o: np.linalg.norm(np.asarray(o["poses"])[:, :2] - np.asarray(truth)[:, :2],  # noqa: E731
                                    axis=1).mean()
-    soft = tool_registry.invoke("slam.graph_slam", None, poses=poses, observations=obs)
-    fixed = tool_registry.invoke("slam.graph_slam", None, poses=poses, observations=obs,
-                                 anchor="fixed")
+    soft = tool_registry.invoke("slam.graph_slam", None, poses=poses, observations=obs,
+                                anchor="soft")
+    fixed = tool_registry.invoke("slam.graph_slam", None, poses=poses, observations=obs)
+    assert fixed == tool_registry.invoke("slam.graph_slam", None, poses=poses,
+                                         observations=obs, anchor="fixed")
     assert fixed["converged"] and fixed["poses"][0] == pytest.approx(poses[0])
     assert err(fixed) < 1.0
     assert abs(soft["poses"][0][2]) > 0.3 and err(soft) > 3 * err(fixed)

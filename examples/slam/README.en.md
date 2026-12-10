@@ -31,13 +31,13 @@ The left panel shows the final maps and paths, and the right panel the position 
 | `fastslam1_step` (100 particles) | Landmark IDs required | 0.15 m |
 | `fastslam2_step` (100 particles, default) | Same as above | 0.37 m |
 | `fastslam2_step(proposal_covariance="motion")` | Same as above | 0.68 m |
-| `graph_slam` (25 poses, one every 2 seconds, in one batch) | IDs required, offline | 2.26 m by default, 0.22 m with `anchor="fixed"` |
+| `graph_slam` (25 poses, one every 2 seconds, in one batch) | IDs required, offline | 0.22 m by default (`anchor="fixed"`), 2.26 m with upstream's `anchor="soft"` |
 | (dead reckoning) | None | 4.05 m |
 
 - The largest map error was 0.26 m for `ekf_slam_step`, 0.18 m for `fastslam1_step`, 0.55 m for `fastslam2_step` with defaults, and 0.97 m with `"motion"`. The maps in the left panel are those of `ekf_slam_step`, `fastslam1_step`, and `fastslam2_step` with `"motion"`.
 - The default noise values come from the upstream demos and are on the large side (3 m in range for FastSLAM, 0.5 rad in bearing for EKF SLAM). Here `motion_noise_std` and `observation_noise_std` are passed to match the simulation.
 - On this drive `fastslam1_step` was the best, and `fastslam2_step` had a larger error with both the default and `"motion"`. The ranking changes with the random seed (see "The FastSLAM 2.0 proposal distribution" below).
-- With its defaults, `graph_slam` is left with an error of 2.26 m (dead reckoning is 4.05 m). The reason and the remedy are in the "Graph SLAM" section.
+- `graph_slam` gives 0.22 m with its default (`anchor="fixed"`; dead reckoning is 4.05 m). With upstream's `anchor="soft"` an error of 2.26 m is left. The reason is in the "Graph SLAM" section.
 
 ### EKF SLAM: how the map grows
 
@@ -81,9 +81,9 @@ The mean position RMSE measured over 8 drives with the same random seeds (300 st
 
 The dead-reckoning pose sequence and the observations at each pose are passed in one batch. Pairs of poses that saw the same landmark become edges (411 edges for the 25 poses here), and Gauss-Newton reduces the cost from 60298 to 484.
 
-**Choosing `anchor`**: the default `anchor="soft"` (same as upstream) only holds the first pose weakly. The shape of the path is recovered correctly, but the whole solution can rotate about the first pose. On this drive the heading of the first pose moved 9.1 deg from the input, and the position RMSE was 2.26 m (grey dotted line). `anchor="fixed"` fixes the first pose at its input value. With the same input the heading offset becomes 0 deg, the position RMSE becomes 0.22 m, and the iterations drop from 10 to 5 (green). The final cost is 484 in both cases; the only difference is the overall orientation.
+**Choosing `anchor`**: the default `anchor="fixed"` fixes the first pose at its input value. Upstream's `anchor="soft"` only holds the first pose weakly. The shape of the path is recovered correctly, but the whole solution can rotate about the first pose. On this drive the heading of the first pose moved 9.1 deg from the input, and the position RMSE was 2.26 m (grey dotted line). With the default `"fixed"` and the same input, the heading offset becomes 0 deg, the position RMSE becomes 0.22 m, and the iterations drop from 10 to 5 (green). The final cost is 484 in both cases; the only difference is the overall orientation.
 
-- If the first pose can be trusted as the reference of the map frame, use `anchor="fixed"`. Leave the default only to reproduce the upstream numbers.
+- The first pose is treated as the reference of the map frame and does not move. Pass `anchor="soft"` only to reproduce the upstream numbers.
 - Every pose must be connected to the first pose through shared landmarks. If one is not, `converged: False` and a reason are returned.
 
 ## The default covariance prediction and `"upstream"`: `ekf_slam_step(covariance_prediction=...)`

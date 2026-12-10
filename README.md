@@ -71,6 +71,7 @@ PythonRobotics の全ディレクトリ（`PathPlanning`、`PathTracking`、`Loc
 | ツール | 引数 | 既定 | 上流の式 |
 |---|---|---|---|
 | `slam.ekf_slam_step` | `covariance_prediction` | `"textbook"` | `"upstream"` |
+| `slam.graph_slam` | `anchor` | `"fixed"` | `"soft"` |
 | `localization.ekf_step` | `jacobian` | `"exact"` | `"upstream"` |
 | `sampling-planning.lqr_planner` / `lqr_rrt_star` | `riccati` | `"matrix"` | `"upstream"` |
 | `sampling-planning.rrt_dubins` ほか | `yaw_check` | `"wrapped"` | `"upstream"` |
