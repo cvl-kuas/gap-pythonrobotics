@@ -780,3 +780,30 @@ def test_cgmres_invalid_arguments_raise(tool_registry):
                 dict(terminal_weight=-1.0), dict(cost="exact")):
         with pytest.raises(ValueError):
             tool_registry.invoke(sim, None, **bad)
+
+
+def test_lqr_feedback_is_not_wrapped_by_default(tool_registry):
+    """PythonRobotics wraps the LQR feedback steering angle to [-pi, pi), so
+    a vehicle several metres off the path steers away from it. The default
+    saturates at the steering limit instead; "upstream" keeps the wrap."""
+    path = [[0.5 * i, 0.0] for i in range(120)]
+    common = dict(path=path, yaw=[0.0] * len(path), curvature=[0.0] * len(path), wheelbase=2.5)
+    for name in ("path-tracking.lqr_steer", "path-tracking.lqr_speed_steer"):
+        step = dict(common, state=[0.0, 6.0, 0.0, 10.0 / 3.6], prev_cross_track_error=6.0)
+        default = tool_registry.invoke(name, None, **step)
+        upstream = tool_registry.invoke(name, None, feedback="upstream", **step)
+        assert default["steer"] == pytest.approx(-math.pi / 4)  # hard towards the path
+        assert upstream["steer"] > 0.0  # away from it
+        near = dict(common, state=[0.0, 0.5, 0.0, 10.0 / 3.6], prev_cross_track_error=0.5)
+        assert tool_registry.invoke(name, None, **near)["steer"] == pytest.approx(
+            tool_registry.invoke(name, None, feedback="upstream", **near)["steer"])
+        with pytest.raises(ValueError):
+            tool_registry.invoke(name, None, feedback="wrap", **step)
+
+    rollout = dict(common, controller="lqr_steer", initial_state=[0.0, 6.0, 0.0, 0.0],
+                   max_time=60.0)
+    default = tool_registry.invoke("path-tracking.simulate", None, **rollout)
+    upstream = tool_registry.invoke("path-tracking.simulate", None, lqr_feedback="upstream",
+                                    **rollout)
+    assert default["reached_goal"] and abs(default["trajectory"][-1][1]) < 0.1
+    assert not upstream["reached_goal"] and upstream["trajectory"][-1][1] > 6.0

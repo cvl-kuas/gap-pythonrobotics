@@ -72,7 +72,9 @@ PythonRobotics の全ディレクトリ（`PathPlanning`、`PathTracking`、`Loc
 | `sampling-planning.lqr_rrt_star` | `variant` | `"checked"` | `"upstream"` |
 | `sampling-planning.closed_loop_rrt_star` | `candidates` | `"all"` | `"upstream"` |
 | `trajectory-generation.frenet_optimal` | `sampling` / `collision_check` | `"closed"` / `"segment"` | `"upstream"` |
-| `path-tracking.cgmres_nmpc` | `steer_gradient` / `gmres_update` | `"exact"` | `"upstream"` |
+| `path-tracking.cgmres_nmpc` | `steer_gradient` / `gmres_update` / `cost` | `"exact"` / `"exact"` / `"arrival"` | `"upstream"` |
+| `path-tracking.lqr_steer` / `lqr_speed_steer` | `feedback` | `"saturate"` | `"upstream"` |
+| `trajectory-generation.frenet_optimal` | `standstill` | `"limit"` | `"upstream"` |
 | `dynamics-control.quadrotor_*` | `formulas` | 傾き補正つき | `"upstream"` |
 
 どちらを既定にするかは精度を実測して決めています（例：EKF SLAM は 100 シード × 3 条件で教科書式が同等以上、`ekf_step` は 60 シードすべてで厳密ヤコビアンのほうが位置 RMSE が小さい）。詳細と、その他の意図的な差分は各バンドルの `SKILL.md` の Gotchas にあります。

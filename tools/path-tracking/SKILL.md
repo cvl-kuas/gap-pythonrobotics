@@ -118,6 +118,12 @@ out = ctx.tool("path-tracking.cgmres_simulate", initial_state=[-4.5, -2.5, 0.785
 - `move_to_pose` to park a unicycle at a pose with a given final heading;
   `dynamic_window` for reactive goal seeking among obstacle points (lidar
   hits) without a global path.
+- `lqr_steer` / `lqr_speed_steer` saturate the feedback steering angle at
+  `max_steer` by default. PythonRobotics first wraps it to `[-pi, pi)`, so
+  from several metres off the path (beyond about 5.4 m at 10 km/h on a
+  straight path with a 2.5 m wheelbase) the command flips sign and the vehicle drives away;
+  `feedback="upstream"` (`lqr_feedback="upstream"` in `simulate`) keeps
+  that. Both agree while the unclipped feedback stays inside `+-pi`.
 - `cgmres_nmpc` to regulate a small car to a state (position, heading and
   speed together) without a QP solver: it arrives within 2 cm and 0.01 rad
   from every start tried up to 100 m away, reversing and shuffling sideways

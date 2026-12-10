@@ -33,7 +33,7 @@ CONTROLLERS = ("pure_pursuit", "stanley", "rear_wheel_feedback", "lqr_steer", "l
 
 
 def simulate(controller, cx, cy, cyaw, ck, state, *, target_speed, dt, max_time, wheelbase,
-             max_steer, goal, goal_tolerance, speed_gain):
+             max_steer, goal, goal_tolerance, speed_gain, lqr_feedback="saturate"):
     """Returns ``(trajectory, times, reached_goal)``."""
     last = len(cx) - 1
     time = 0.0
@@ -80,12 +80,12 @@ def simulate(controller, cx, cy, cyaw, ck, state, *, target_speed, dt, max_time,
             elif controller == "lqr_steer":
                 steer, target, e, th_e = _steering.lqr_steer(
                     state, cx, cy, cyaw, ck, e, th_e, dt=dt, wheelbase=wheelbase,
-                    max_steer=max_steer)
+                    max_steer=max_steer, feedback_mode=lqr_feedback)
                 accel = _steering.proportional_accel(profile[target], state[3], speed_gain)
             else:
                 steer, accel, target, e, th_e = _steering.lqr_speed_steer(
                     state, cx, cy, cyaw, ck, profile, e, th_e, dt=dt, wheelbase=wheelbase,
-                    max_steer=max_steer)
+                    max_steer=max_steer, feedback_mode=lqr_feedback)
             advance(accel, steer)
             if math.hypot(state[0] - goal[0], state[1] - goal[1]) <= goal_tolerance:
                 reached = True

@@ -194,8 +194,24 @@ def _weights(diag, n, name):
     return np.diag(arr)
 
 
+LQR_FEEDBACK = ("saturate", "upstream")
+
+
+def _lqr_feedback(angle, mode):
+    """Feedback steering angle before the steering limit is applied.
+
+    Upstream wraps it to [-pi, pi) (``pi_2_pi``). The LQR output is a steering
+    command, not a heading, so a large error (several metres off the path)
+    wraps to the opposite sign and steers the vehicle away. ``"saturate"``
+    leaves it alone and lets the steering limit clip it.
+    """
+    if mode not in LQR_FEEDBACK:
+        raise ValueError(f"feedback must be one of {LQR_FEEDBACK}, got {mode!r}")
+    return angle_mod(angle) if mode == "upstream" else angle
+
+
 def lqr_steer(state, cx, cy, cyaw, ck, prev_error, prev_heading_error, *, dt, wheelbase,
-              max_steer, q_diag=None, r_diag=None):
+              max_steer, q_diag=None, r_diag=None, feedback_mode="saturate"):
     """Returns ``(steer, target_index, lateral_error, heading_error)``."""
     Q, R = _weights(q_diag, 4, "q_diag"), _weights(r_diag, 1, "r_diag")
     ind, e = nearest_index(state, cx, cy, cyaw)
@@ -214,12 +230,13 @@ def lqr_steer(state, cx, cy, cyaw, ck, prev_error, prev_heading_error, *, dt, wh
 
     err = np.array([[e], [(e - prev_error) / dt], [th_e], [(th_e - prev_heading_error) / dt]])
     feedforward = math.atan2(wheelbase * float(ck[ind]), 1.0)
-    feedback = angle_mod(float((-K @ err)[0, 0]))
+    feedback = _lqr_feedback(float((-K @ err)[0, 0]), feedback_mode)
     return _clip(feedforward + feedback, max_steer), ind, e, th_e
 
 
 def lqr_speed_steer(state, cx, cy, cyaw, ck, speed_profile, prev_error, prev_heading_error, *,
-                    dt, wheelbase, max_steer, q_diag=None, r_diag=None):
+                    dt, wheelbase, max_steer, q_diag=None, r_diag=None,
+                    feedback_mode="saturate"):
     """Returns ``(steer, accel, target_index, lateral_error, heading_error)``."""
     Q, R = _weights(q_diag, 5, "q_diag"), _weights(r_diag, 2, "r_diag")
     ind, e = nearest_index(state, cx, cy, cyaw)
@@ -242,7 +259,7 @@ def lqr_speed_steer(state, cx, cy, cyaw, ck, speed_profile, prev_error, prev_hea
                     [v - float(speed_profile[ind])]])
     u = -K @ err
     feedforward = math.atan2(wheelbase * float(ck[ind]), 1.0)
-    feedback = angle_mod(float(u[0, 0]))
+    feedback = _lqr_feedback(float(u[0, 0]), feedback_mode)
     return _clip(feedforward + feedback, max_steer), float(u[1, 0]), ind, e, th_e
 
 

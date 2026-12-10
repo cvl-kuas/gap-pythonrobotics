@@ -259,6 +259,7 @@ def lqr_steer(
     max_steer: float = math.pi / 4,
     q_diag: list[float] | None = None,
     r_diag: list[float] | None = None,
+    feedback: str = "saturate",
 ) -> SteerCommand:
     """One LQR steering step; speed is a separate proportional loop.
 
@@ -278,6 +279,10 @@ def lqr_steer(
         q_diag: 4 state weights for ``[e, de/dt, th_e, dth_e/dt]``
             (default all 1).
         r_diag: 1 steering weight (default 1).
+        feedback: ``"saturate"`` (default) lets the steering limit clip the
+            LQR feedback angle. ``"upstream"`` first wraps it to [-pi, pi)
+            as PythonRobotics does, which reverses the steering when the
+            vehicle is several metres off the path.
     """
     st = as_state(state)
     cx, cy, cyaw, ck = as_path(path, yaw, curvature, need_yaw=True, need_curvature=True)
@@ -285,7 +290,8 @@ def lqr_steer(
     check_positive(dt=dt)
     steer, target, error, heading_error = _steering.lqr_steer(
         st, cx, cy, cyaw, ck, prev_cross_track_error, prev_heading_error, dt=dt,
-        wheelbase=wheelbase, max_steer=max_steer, q_diag=q_diag, r_diag=r_diag)
+        wheelbase=wheelbase, max_steer=max_steer, q_diag=q_diag, r_diag=r_diag,
+        feedback_mode=feedback)
     accel = _steering.proportional_accel(target_speed, st[3], speed_gain)
     return _steer_command(steer, accel, target, error, heading_error)
 
@@ -307,6 +313,7 @@ def lqr_speed_steer(
     max_steer: float = math.pi / 4,
     q_diag: list[float] | None = None,
     r_diag: list[float] | None = None,
+    feedback: str = "saturate",
 ) -> SteerCommand:
     """One combined speed-and-steering LQR step.
 
@@ -328,6 +335,10 @@ def lqr_speed_steer(
         q_diag: 5 state weights for ``[e, de/dt, th_e, dth_e/dt, v - v_ref]``
             (default all 1).
         r_diag: 2 input weights for ``[steer, accel]`` (default all 1).
+        feedback: ``"saturate"`` (default) lets the steering limit clip the
+            LQR feedback angle. ``"upstream"`` first wraps it to [-pi, pi)
+            as PythonRobotics does, which reverses the steering when the
+            vehicle is several metres off the path.
     """
     st = as_state(state)
     cx, cy, cyaw, ck = as_path(path, yaw, curvature, need_yaw=True, need_curvature=True)
@@ -336,7 +347,8 @@ def lqr_speed_steer(
     profile = _speed_profile(speed_profile, target_speed, len(cx))
     steer, accel, target, error, heading_error = _steering.lqr_speed_steer(
         st, cx, cy, cyaw, ck, profile, prev_cross_track_error, prev_heading_error, dt=dt,
-        wheelbase=wheelbase, max_steer=max_steer, q_diag=q_diag, r_diag=r_diag)
+        wheelbase=wheelbase, max_steer=max_steer, q_diag=q_diag, r_diag=r_diag,
+        feedback_mode=feedback)
     return _steer_command(steer, accel, target, error, heading_error)
 
 
@@ -548,6 +560,7 @@ def simulate(
     goal: list[float] | None = None,
     goal_tolerance: float = 0.3,
     speed_gain: float = 1.0,
+    lqr_feedback: str = "saturate",
 ) -> Rollout:
     """Roll a controller out on the kinematic bicycle until it reaches the goal.
 
@@ -574,6 +587,8 @@ def simulate(
             index reaches the last path point instead).
         speed_gain: Proportional speed gain [1/s] (unused by
             ``lqr_speed_steer``).
+        lqr_feedback: ``"saturate"`` or ``"upstream"`` for the two LQR
+            controllers (see ``lqr_steer``'s ``feedback``).
     """
     if controller not in _simulate.CONTROLLERS:
         raise ValueError(f"controller must be one of {', '.join(_simulate.CONTROLLERS)}")
@@ -589,7 +604,8 @@ def simulate(
     trajectory, times, reached = _simulate.simulate(
         controller, cx, cy, cyaw, ck, as_state(initial_state, 4, "initial_state"),
         target_speed=target_speed, dt=dt, max_time=max_time, wheelbase=wheelbase,
-        max_steer=max_steer, goal=goal_xy, goal_tolerance=goal_tolerance, speed_gain=speed_gain)
+        max_steer=max_steer, goal=goal_xy, goal_tolerance=goal_tolerance, speed_gain=speed_gain,
+        lqr_feedback=lqr_feedback)
     max_error, rms_error = _simulate.error_stats(trajectory, cx, cy)
     return {"trajectory": [[float(a) for a in row] for row in trajectory],
             "time": [float(t) for t in times], "reached_goal": bool(reached),
