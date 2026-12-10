@@ -206,7 +206,11 @@ swarm = ctx.tool("trajectory-generation.particle_swarm", start=[-40, -40], goal=
   every dimension (`ValueError` otherwise), and `dmp_rollout` scales the
   learned shape by `goal - start` per dimension: a goal close to the start
   in one dimension flattens that dimension, a flipped sign mirrors it.
-  Keep `spring_constant`/`damping` equal in fit and rollout.
+  `scaling="none"` (pass it to both tools) drops that scaling: the shape is
+  replayed at its demonstrated size, and a dimension may end where it
+  started. Keep `spring_constant`/`damping` equal in fit and rollout.
+- `fit_rmse` compares the replay with each sample at the same time
+  (`path[k]` with sample `k`); until this fix it compared one step late.
 - **`elastic_bands` works in grid cells, not metres**, on a map indexed
   `grid[ix][iy]`; scale your path and obstacles to cells first. The default
   gains suit maps of a few hundred cells. Bubble radii are clamped to

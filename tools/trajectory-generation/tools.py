@@ -361,6 +361,7 @@ class DmpModel(TypedDict):
     n_samples: int  # number of demonstration samples
     start: list[float]  # first demonstration sample
     goal: list[float]  # last demonstration sample
+    scaling: str  # forcing-term scaling the weights were fitted with; pass it to dmp_rollout
     fit_rmse: float  # RMS residual of the least-squares fit of the forcing term
 
 
@@ -380,6 +381,7 @@ def dmp_fit(
     spring_constant: float = 156.25,
     damping: float = 25.0,
     dt: float | None = None,
+    scaling: str = "goal_start",
 ) -> DmpModel:
     """Learn the forcing term that makes a spring-damper system retrace a demonstration.
 
@@ -391,17 +393,25 @@ def dmp_fit(
         spring_constant: Virtual spring constant K.
         damping: Virtual damper coefficient B (``2 * sqrt(K)`` is critical).
         dt: Sample spacing [s]; defaults to ``duration / len(demonstration)``.
+        scaling: ``"goal_start"`` (upstream): the forcing term is scaled by
+            ``goal - start``, so a replay towards a farther goal stretches the
+            motion; every dimension must then start and end at different
+            values. ``"none"``: unscaled, the shape is replayed at its
+            demonstrated size plus the spring's smooth response to the goal
+            change; allows dimensions that return to their start.
     """
     weights, dt_used = _dmp.fit(demonstration, float(duration), int(n_basis),
-                                float(spring_constant), float(damping), dt)
+                                float(spring_constant), float(damping), dt, scaling)
     data = np.asarray(demonstration, dtype=float)
-    # residual of the fit, evaluated by replaying the forcing term
+    # residual of the fit, evaluated by replaying the forcing term;
+    # replay[k] is the state at t = k dt, like data[k] (replay[1:] would lag one step)
     _, replay = _dmp.rollout(weights, data[0], data[-1], float(duration), dt_used, len(data),
-                             float(spring_constant), float(damping))
-    rmse = float(np.sqrt(np.mean(np.sum((replay[1:] - data) ** 2, axis=1))))
+                             float(spring_constant), float(damping), scaling)
+    rmse = float(np.sqrt(np.mean(np.sum((replay[:-1] - data) ** 2, axis=1))))
     return {"weights": weights.tolist(), "n_basis": int(n_basis), "dt": dt_used,
             "duration": float(duration), "n_samples": int(len(data)),
-            "start": data[0].tolist(), "goal": data[-1].tolist(), "fit_rmse": rmse}
+            "start": data[0].tolist(), "goal": data[-1].tolist(), "fit_rmse": rmse,
+            "scaling": scaling}
 
 
 @tool(name="trajectory-generation.dmp_rollout",
@@ -416,6 +426,7 @@ def dmp_rollout(
     n_steps: int | None = None,
     spring_constant: float = 156.25,
     damping: float = 25.0,
+    scaling: str = "goal_start",
 ) -> DmpRollout:
     """Integrate the DMP from ``start`` towards ``goal`` over ``duration``.
 
@@ -430,9 +441,10 @@ def dmp_rollout(
             Upstream always uses the demonstration's ``n_samples``.
         spring_constant: Virtual spring constant K used for the fit.
         damping: Virtual damper coefficient B used for the fit.
+        scaling: The ``scaling`` the weights were fitted with.
     """
     time, positions = _dmp.rollout(weights, start, goal, float(duration), float(dt), n_steps,
-                                   float(spring_constant), float(damping))
+                                   float(spring_constant), float(damping), scaling)
     error = float(np.linalg.norm(positions[-1] - np.asarray(goal, dtype=float)))
     return {"path": positions.tolist(), "time": time.tolist(), "goal_error": error}
 

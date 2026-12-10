@@ -677,6 +677,28 @@ def test_ransac_normal_matches_upstream(tool_registry, seed):
     assert out["inlier_ratio"] > 0.7 and 1 <= out["iterations"] <= 168
 
 
+def test_ransac_sample_finds_the_floor_under_clutter(tool_registry):
+    # Found in gap-mobile's 3D port: upstream's candidates all pass through the
+    # centroid of *all* points, so clutter on one side lifts every candidate
+    # off the floor and none reaches the threshold (77 % of the points are floor).
+    rng = np.random.default_rng(0)
+    floor = np.column_stack([rng.uniform(0, 4, 400), rng.uniform(0, 4, 400),
+                             rng.normal(0, 0.01, 400)])
+    box = np.column_stack([rng.uniform(3, 4, 120), rng.uniform(3, 4, 120),
+                           rng.uniform(0.3, 1.0, 120)])
+    pts = np.vstack([floor, box]).tolist()
+    for seed in range(3):
+        up = tool_registry.invoke("mapping.normal_vector_estimation", None, points=pts, seed=seed)
+        assert not up["found"] and up["inlier_ratio"] < 0.5
+        out = tool_registry.invoke("mapping.normal_vector_estimation", None, points=pts,
+                                   seed=seed, method="ransac_sample")
+        assert out["found"] and out["inlier_ratio"] > 0.7
+        assert abs(out["normal"][2]) > math.cos(math.radians(5.0))  # first good triangle, no refit
+        assert abs(out["center"][2]) < 0.02  # a point on the floor, not the lifted centroid
+        dist = np.abs((np.array(pts) - out["center"]) @ np.array(out["normal"]))
+        assert out["inlier_ratio"] == pytest.approx(np.mean(dist <= 0.1), abs=0.01)
+
+
 def test_normal_estimation_clean_failures_and_bad_arguments(tool_registry):
     # A ball of points has no dominant plane.
     ball = np.random.default_rng(0).normal(size=(200, 3)).tolist()

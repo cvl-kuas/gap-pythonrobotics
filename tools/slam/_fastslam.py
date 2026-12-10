@@ -27,7 +27,14 @@ mean of the observation-aware proposal). Differences:
   angles), and zero total weight falls back to uniform weights.
 - As upstream, FastSLAM 2.0 moves the pose to the proposal *mean* (it does
   not draw from the proposal) and never inflates the per-particle pose
-  covariance during prediction.
+  covariance during prediction, so that covariance only shrinks: after a
+  few steps the proposal stops moving the poses and 2.0 behaves like 1.0.
+  ``proposal="motion"`` (not upstream) is the textbook proposal (Montemerlo
+  et al. 2003): it restarts each step from the noise-free prediction and the
+  motion covariance, weights each sighting with the full predictive
+  covariance ``Hv Σ Hvᵀ + Hf Pf Hfᵀ + Q``, moves the pose to the proposal
+  mean before the landmark update, and finally samples the pose from the
+  proposal.
 """
 
 from __future__ import annotations
@@ -137,6 +144,50 @@ def _inv(mats):
         return np.linalg.pinv(mats)
 
 
+def _gauss(dz, s):
+    det = np.linalg.det(s)
+    out = np.ones(len(det))  # singular innovation: leave the weight alone
+    ok = det > 0
+    maha = np.einsum("ni,nij,nj->n", dz, _inv(s), dz)
+    out[ok] = np.exp(-0.5 * maha[ok]) / (2.0 * math.pi * np.sqrt(det[ok]))
+    return out
+
+
+def _textbook_update(zi, old, pose, pose_cov, xf, pf, w, q_obs):
+    """FastSLAM 2.0 sighting update (Montemerlo et al. 2003), in place."""
+    zp, hv, _, sf = _jacobians(pose[old], xf, pf, q_obs)
+    dz = _innovation(zi, zp)
+    sig = pose_cov[old]
+    hv_t = hv.transpose(0, 2, 1)
+    s_tot = sf + hv @ sig @ hv_t
+    w[old] *= _gauss(dz, s_tot)
+    # proposal mean and covariance without inverting the (rank-2) motion covariance
+    k_v = sig @ hv_t @ _inv(s_tot)
+    pose[old] += np.einsum("nij,nj->ni", k_v, dz)
+    pose[old, 2] = wrap(pose[old, 2])
+    pose_cov[old] = sig - k_v @ hv @ sig
+    # landmark EKF update at the moved pose
+    zp, _, hf, sf = _jacobians(pose[old], xf, pf, q_obs)
+    dz = _innovation(zi, zp)
+    s = (sf + sf.transpose(0, 2, 1)) * 0.5
+    gain = pf @ hf.transpose(0, 2, 1) @ _inv(s)
+    xf += np.einsum("nij,nj->ni", gain, dz)
+    pf -= gain @ s @ gain.transpose(0, 2, 1)
+
+
+PROPOSALS = ("upstream", "motion")
+
+
+def _motion_cov(pose, dt, r_std):
+    """Per-particle 3×3 pose covariance of one motion step from the control noise."""
+    n = len(pose)
+    j = np.zeros((n, 3, 2))
+    j[:, 0, 0] = dt * np.cos(pose[:, 2])
+    j[:, 1, 0] = dt * np.sin(pose[:, 2])
+    j[:, 2, 1] = dt
+    return j @ np.diag(r_std ** 2) @ j.transpose(0, 2, 1)
+
+
 def _innovation(z, zp):
     dz = z[None, 0:2] - zp
     dz[:, 1] = wrap(dz[:, 1])
@@ -144,8 +195,14 @@ def _innovation(z, zp):
 
 
 def fastslam_step(particles, u, observations, dt, motion_noise_std, observation_noise_std,
-                  resample_threshold, seed, version):
-    """One FastSLAM step. Returns ``(particles, pose, landmarks, n_eff, resampled)``."""
+                  resample_threshold, seed, version, proposal="upstream"):
+    """One FastSLAM step. Returns ``(particles, pose, landmarks, n_eff, resampled)``.
+
+    ``proposal`` (FastSLAM 2.0 only): ``"upstream"`` or ``"motion"`` (the
+    textbook proposal, see the module notes).
+    """
+    if proposal not in PROPOSALS:
+        raise ValueError(f"proposal_covariance must be one of {PROPOSALS}")
     u = np.asarray(u, dtype=float).ravel()
     if u.shape != (2,) or not np.all(np.isfinite(u)):
         raise ValueError("u must be [v, yaw_rate]")
@@ -171,10 +228,21 @@ def fastslam_step(particles, u, observations, dt, motion_noise_std, observation_
     rng = np.random.default_rng(seed)
 
     # Predict: every particle integrates its own noisy copy of the input.
+    pose_prev = pose.copy()
     ud = u[None, :] + rng.standard_normal((n, 2)) * r_std
     pose[:, 0] += dt * np.cos(pose[:, 2]) * ud[:, 0]
     pose[:, 1] += dt * np.sin(pose[:, 2]) * ud[:, 0]
     pose[:, 2] = wrap(pose[:, 2] + dt * ud[:, 1])
+    textbook = version == 2 and proposal == "motion"
+    if textbook:
+        # the proposal starts from the noise-free prediction and its motion covariance;
+        # the pose is sampled from the final proposal after all sightings
+        pose = pose_prev
+        pose[:, 0] += dt * np.cos(pose[:, 2]) * u[0]
+        pose[:, 1] += dt * np.sin(pose[:, 2]) * u[0]
+        pose[:, 2] = wrap(pose[:, 2] + dt * u[1])
+        pose_cov = _motion_cov(pose, dt, r_std)
+        rng_s = np.random.default_rng(None if seed is None else [int(seed), 1])
 
     # Update with each observation.
     for zi in z:
@@ -195,6 +263,10 @@ def fastslam_step(particles, u, observations, dt, motion_noise_std, observation_
         if not np.any(old):
             continue
         xf, pf = lm[old, j], lm_cov[old, j]
+        if textbook:
+            _textbook_update(zi, old, pose, pose_cov, xf, pf, w, q_obs)
+            lm[old, j], lm_cov[old, j] = xf, pf
+            continue
         zp, _, hf, sf = _jacobians(pose[old], xf, pf, q_obs)
         dz = _innovation(zi, zp)
         sf_inv = _inv(sf)
@@ -219,6 +291,12 @@ def fastslam_step(particles, u, observations, dt, motion_noise_std, observation_
             pose_cov[old] = cov
             pose[old] += np.einsum("nij,nj->ni", cov @ hv_t @ sf_inv, dz)
             pose[old, 2] = wrap(pose[old, 2])
+
+    if textbook:
+        vals, vecs = np.linalg.eigh((pose_cov + pose_cov.transpose(0, 2, 1)) * 0.5)
+        root = vecs * np.sqrt(np.clip(vals, 0.0, None))[:, None, :]
+        pose += np.einsum("nij,nj->ni", root, rng_s.standard_normal((n, 3)))
+        pose[:, 2] = wrap(pose[:, 2])
 
     # Low-variance resampling when the effective particle count is low.
     w = _normalise(w)

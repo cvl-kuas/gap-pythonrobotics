@@ -142,7 +142,17 @@ g = ctx.tool("slam.graph_slam",
 - The FastSLAM tools copy particles when resampling (upstream aliases them)
   and average yaw on the circle. `fastslam2_step` moves each pose to the
   proposal mean, as upstream does, rather than sampling from the proposal.
-- `graph_slam` softly anchors the first pose; every pose must be linked to
+- **FastSLAM 2.0's default proposal is upstream's, and it fades out.** Each
+  particle's `pose_cov` is carried from step to step and only ever shrinks,
+  so after a few steps the proposal stops moving the poses and 2.0 behaves
+  like 1.0. Pass `proposal_covariance="motion"` for the textbook proposal
+  (restart from the motion noise every step, sample the pose from the
+  proposal); on the tests' 200-step run it cut the position RMSE from 0.57 m
+  to 0.27 m.
+- `graph_slam` softly anchors the first pose by default (upstream). The
+  unit prior barely holds the graph, which can turn about the first pose by
+  tens of degrees and end worse than dead reckoning; pass `anchor="fixed"`
+  to hold the first pose exactly. Every pose must be linked to
   it through shared landmarks, otherwise the result is
   `converged: False`. Poses are not otherwise tied to odometry, so the
   dead-reckoning input is only the initial guess.
