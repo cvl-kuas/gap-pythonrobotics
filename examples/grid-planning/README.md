@@ -1,5 +1,7 @@
 # grid-planning の動作例
 
+[English](README.en.md) | 日本語
+
 格子探索の経路計画ツール 14 個の動作例です。図と動画はすべて [`make.py`](make.py) が登録済みツールを呼び出して生成したものです（`python examples/grid-planning/make.py`）。ツールの引数と注意点は [`tools/grid-planning/SKILL.md`](../../tools/grid-planning/SKILL.md) にあります。
 
 地図は PythonRobotics の `a_star.py` と同じ、仕切り壁が 2 枚ある 60 m 四方の部屋です。障害物は点の集まりで渡し、`robot_radius` の分だけ膨らませて扱われます。

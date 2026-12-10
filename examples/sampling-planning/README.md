@@ -1,5 +1,7 @@
 # sampling-planning の動作例
 
+[English](README.en.md) | 日本語
+
 サンプリングベースの経路計画ツール 12 個の動作例です。図と動画はすべて [`make.py`](make.py) が登録済みツールを呼び出して生成したものです（`python examples/sampling-planning/make.py`）。ツールの引数と注意点は [`tools/sampling-planning/SKILL.md`](../../tools/sampling-planning/SKILL.md) にあります。
 
 障害物は円 `[x, y, radius]` で渡します（`prm` だけは点 `[x, y]`）。格子はなく、連続空間で計画します。乱数を使うので、**`seed` を渡さないと呼ぶたびに経路が変わります**。この例ではすべての呼び出しに `seed` を渡しています。

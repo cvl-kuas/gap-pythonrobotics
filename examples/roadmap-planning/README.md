@@ -1,5 +1,7 @@
 # roadmap-planning の動作例
 
+[English](README.en.md) | 日本語
+
 ロードマップ型の経路計画ツール 2 個の動作例です。図と動画はすべて [`make.py`](make.py) が登録済みツールを呼び出して生成したものです（`python examples/roadmap-planning/make.py`）。ツールの引数と注意点は [`tools/roadmap-planning/SKILL.md`](../../tools/roadmap-planning/SKILL.md) にあります。
 
 どちらも地図を格子に切らず、少数のノードからなるグラフ（ロードマップ）を作って Dijkstra で探索します。返る経路は折れ点の少ない折れ線です。乱数は使わないので、同じ引数なら結果は毎回同じです。

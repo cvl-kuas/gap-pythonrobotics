@@ -1,5 +1,7 @@
 # coverage-planning の動作例
 
+[English](README.en.md) | 日本語
+
 領域全体を塗りつぶすように走る経路（カバレッジ経路）を作るツール 3 個の動作例です。図と動画はすべて [`make.py`](make.py) が登録済みツールを呼び出して生成したものです（`python examples/coverage-planning/make.py`）。ツールの引数と注意点は [`tools/coverage-planning/SKILL.md`](../../tools/coverage-planning/SKILL.md) にあります。
 
 どのツールも経路のほかに、空きセルのうち何割を通ったか（`coverage_ratio`）を返します。乱数は使わないので、同じ引数なら結果は毎回同じです。
