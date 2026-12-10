@@ -1,0 +1,145 @@
+{
+  "version": 3,
+  "meta": {
+    "name": "localize_with_fallback",
+    "description": "EKF over a GPS log; when the final belief is wider than max_std, a particle filter over landmark ranges instead."
+  },
+  "nodes": {
+    "localize": {
+      "type": "subgraph",
+      "ref": "localize_sg"
+    },
+    "done": {
+      "type": "end",
+      "status": "success"
+    },
+    "abort": {
+      "type": "end",
+      "status": "failure"
+    }
+  },
+  "edges": [
+    [
+      "START",
+      "localize"
+    ]
+  ],
+  "conditional_edges": {
+    "localize": {
+      "router_field": "exit",
+      "mapping": {
+        "gps_ok": "done",
+        "used_landmarks": "done",
+        "error": "abort"
+      }
+    }
+  },
+  "subgraphs": {
+    "localize_sg": {
+      "skill": "generic",
+      "inputs": {},
+      "outputs": {},
+      "nodes": {
+        "log": {
+          "type": "script",
+          "inputs": {
+            "steps": 200,
+            "gps_until": 80,
+            "seed": 5,
+            "landmarks": [
+              [
+                10.0,
+                0.0
+              ],
+              [
+                10.0,
+                10.0
+              ],
+              [
+                0.0,
+                15.0
+              ],
+              [
+                -5.0,
+                20.0
+              ]
+            ]
+          },
+          "script": "scripts/drive_log.py"
+        },
+        "ekf": {
+          "type": "script",
+          "inputs": {
+            "controls": {
+              "$ref": "log.controls"
+            },
+            "fixes": {
+              "$ref": "log.fixes"
+            },
+            "max_std": 1.0
+          },
+          "script": "scripts/run_ekf.py"
+        },
+        "particle_filter": {
+          "type": "script",
+          "inputs": {
+            "controls": {
+              "$ref": "log.controls"
+            },
+            "ranges": {
+              "$ref": "log.ranges"
+            },
+            "n_particles": 100,
+            "seed": 0
+          },
+          "script": "scripts/run_pf.py"
+        },
+        "gps_ok": {
+          "type": "noop"
+        },
+        "used_landmarks": {
+          "type": "noop"
+        }
+      },
+      "edges": [
+        [
+          "START",
+          "log"
+        ],
+        [
+          "log",
+          "ekf"
+        ],
+        [
+          "particle_filter",
+          "used_landmarks"
+        ],
+        [
+          "gps_ok",
+          "END"
+        ],
+        [
+          "used_landmarks",
+          "END"
+        ]
+      ],
+      "conditional_edges": {
+        "ekf": {
+          "router_field": "confident",
+          "mapping": {
+            "True": "gps_ok",
+            "False": "particle_filter"
+          }
+        }
+      },
+      "exit": {
+        "router_field": null,
+        "success_values": [
+          "gps_ok",
+          "used_landmarks"
+        ]
+      },
+      "on_error": "error"
+    }
+  }
+}
