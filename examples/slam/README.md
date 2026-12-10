@@ -1,5 +1,7 @@
 # slam の動作例
 
+[English](README.en.md) | 日本語
+
 SLAM の 7 ツールの動作例です。図と動画はすべて [`make.py`](make.py) が登録済みツールを呼び出して生成したものです（`python examples/slam/make.py`）。ツールの引数と注意点は [`tools/slam/SKILL.md`](../../tools/slam/SKILL.md) にあります。
 
 フィルタ系のツール（`ekf_slam_step`、`fastslam1_step`、`fastslam2_step`）は**1 ステップ分**で、状態を持ちません。返ってきた状態を次の呼び出しに渡します。そのため `make.py` は走行をシミュレーションし（雑音は乱数種を固定）、周期ごとにツールを 1 回呼んでいます。

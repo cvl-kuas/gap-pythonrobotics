@@ -1,5 +1,7 @@
 # mapping の動作例
 
+[English](README.en.md) | 日本語
+
 点群から地図や形状を作るツール 15 個の動作例です。図と動画はすべて [`make.py`](make.py) が登録済みツールを呼び出して生成したものです（`python examples/mapping/make.py`）。ツールの引数と注意点は [`tools/mapping/SKILL.md`](../../tools/mapping/SKILL.md) にあります。
 
 前半の題材は、6 m × 4 m の部屋に円柱と箱を置き、2D ライダー（2° 刻み 180 本）で 1 回スキャンした点列です（`make.py` の `lidar_scan()` が生成）。格子地図を返すツールは結果の形が共通で、`grid[ix][iy]`（x が先）、セル `(ix, iy)` の中心は `origin + [ix, iy] * resolution` です。

@@ -1,5 +1,7 @@
 # localization の動作例
 
+[English](README.en.md) | 日本語
+
 自己位置推定フィルタ 11 ツールの動作例です。図と動画はすべて [`make.py`](make.py) が登録済みツールを呼び出して生成したものです（`python examples/localization/make.py`）。ツールの引数と注意点は [`tools/localization/SKILL.md`](../../tools/localization/SKILL.md) にあります。
 
 このバンドルのツールはどれも**フィルタの 1 ステップ**で、状態を持ちません。前回の信念（`x`/`P`、`particles`/`weights`、`ensemble`、`belief`/`residual`）を渡すと新しい信念が返るので、それを次の呼び出しに渡します。そのため `make.py` は走行をシミュレーションし（雑音は乱数種を固定）、周期ごとにツールを 1 回呼んでいます。

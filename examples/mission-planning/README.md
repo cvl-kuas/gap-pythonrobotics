@@ -1,5 +1,7 @@
 # mission-planning の動作例
 
+[English](README.en.md) | 日本語
+
 状態機械とビヘイビアツリーのツール 5 個の動作例です。図と動画はすべて [`make.py`](make.py) が登録済みツールを呼び出して生成したものです（`python examples/mission-planning/make.py`）。ツールの引数と注意点は [`tools/mission-planning/SKILL.md`](../../tools/mission-planning/SKILL.md) にあります。
 
 このバンドルのツールは状態を持ちません。状態機械もツリーも JSON のデータとして渡し、1 回の呼び出しが 1 ステップです。現在の状態（`state`）やノードの記憶（`memory`）は結果から受け取って次の呼び出しに渡します。コールバックやアクションは実行されず、**名前が返るだけ**なので、実行するのは呼び出し側です。この例では、バッテリーの増減やアクションの所要時間といった「世界」の側を `make.py` と [`graph/scripts/run_tree.py`](graph/scripts/run_tree.py) の数行のシミュレーションで用意しています。

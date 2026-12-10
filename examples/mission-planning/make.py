@@ -138,10 +138,13 @@ def fig_machine():
     ex.savefig(fig, IMG / "state_machine.png")
     # PlantUML's transition lines are valid Mermaid stateDiagram lines too.
     body = [line.replace("\\n", " ") for line in uml.splitlines()[1:-1]]
-    embed(HERE / "README.md", "plantuml",
-          "```text\n" + uml + "\n```")
-    embed(HERE / "README.md", "statediagram",
-          "```mermaid\nstateDiagram-v2\n" + "\n".join("  " + b for b in body) + "\n```")
+    for readme in (HERE / "README.md", HERE / "README.en.md"):   # the blocks are tool output, same in both
+        if not readme.exists():
+            continue
+        embed(readme, "plantuml",
+              "```text\n" + uml + "\n```")
+        embed(readme, "statediagram",
+              "```mermaid\nstateDiagram-v2\n" + "\n".join("  " + b for b in body) + "\n```")
 
 
 def fig_validate():
