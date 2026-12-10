@@ -18,9 +18,10 @@ Differences from upstream:
 
 - stateless: the ``N x 6`` solution is an argument and a result instead of
   the attributes of ``NMPCControllerCGMRES``;
-- the terminal cost is ``0.5 w |x_N - reference|^2`` for any reference
-  ``[x, y, yaw, v]`` and weight ``w`` (``terminal_weight``, default 1);
-  upstream hard-codes the origin at rest and ``w = 1``;
+- the reference ``[x, y, yaw, v]`` and the weight ``w`` of the quadratic
+  state error (``terminal_weight``, default 1) are arguments; upstream
+  hard-codes the origin at rest and ``w = 1``;
+- the default cost is not upstream's (``cost``, below);
 - wheel base, input limits, dummy weights, horizon and gains are arguments
   (upstream's module constants are the defaults), and the control period
   ``dt`` over which the solution is integrated is separate from the
@@ -76,17 +77,40 @@ no safeguards), :func:`cgmres_step`:
   ``u = u_max sin(theta)`` (L-BFGS-B, which cannot end in a saddle), from the
   current solution and then from the closed-form start. Only when all of
   that fails is the update a clean failure;
-- stationary points: at rest with zero inputs ``F = 0`` whenever the
-  remaining error is abeam, however large (steering does nothing at
-  standstill), and upstream's controller stays there as well. A parked
-  vehicle is compared with ``4 x 2 x 4`` go-and-stop manoeuvres and, when one
-  is cheaper, the solution is replaced by the minimum the descent reaches
-  from it (:func:`escape`).
+- plan search: the continuation method follows one local solution. At rest
+  with zero inputs ``F = 0`` whenever the remaining error is abeam, however
+  large (steering does nothing at standstill), and upstream's controller
+  stays there. Every ``SEARCH_PERIOD`` of controller time a vehicle that
+  stands (speed error and first acceleration below ``SLOW``) has its plan
+  compared with the minima a descent reaches from the cheapest of
+  ``4 x 2 x 5`` go-and-stop manoeuvres (three that start forward, three
+  backward) and takes the cheapest (:func:`escape`).
 
-What the safeguards do not change is the optimal control problem: with
-upstream's weights the vehicle parks up to a few decimetres beside the
-reference because removing the rest costs more input than it is worth (see
-the bundle's SKILL.md for measured numbers).
+The cost (``cost``). Upstream's is ``0.5 w |x_N - ref|^2 + 0.5 int(accel^2 +
+steer^2)`` and with it the vehicle parks beside the reference; that is the
+optimum of the problem, not a solver defect (checked with scipy on the same
+discretised problem: at rest 1 m abeam the global optimum is to stay, and
+still is 0.5 m abeam with ``w = 10`` and 0.05 m abeam with ``w = 100``):
+
+- a car cannot move sideways. The cheapest inputs that remove a lateral
+  offset ``e`` within one horizon cost ``2.72 e^(2/3)`` and those that remove
+  a heading error ``th`` cost ``0.73 th`` (measured, see ``LATERAL_TO_GO``),
+  against ``0.5 w e^2`` and ``0.5 w th^2`` for leaving them: below some size
+  no quadratic weight makes the manoeuvre worth it;
+- no cost accrues while the vehicle waits, so a plan whose best duration is
+  shorter than the horizon starts with zero inputs, and a receding horizon
+  then waits for ever (seen with the lateral and heading terms charged at
+  the end only; that too is the optimum, checked with scipy).
+
+``cost="arrival"`` (the default) therefore charges the state error
+``E(x) = 0.5 w |x - ref|^2 + k |lateral|^(2/3) + k' |heading|`` at the end of
+the horizon and, weighted ``1 / horizon_time``, at every stage in between,
+with ``k``, ``k'`` twice those costs to go (scaled with the horizon time and
+wheel base) and both terms quadratic inside ``LATERAL_CORE`` /``YAW_CORE``.
+"Lateral" is across the reference heading. These terms bend within
+centimetres, so the finite differences of the safeguarded update are then
+taken over ``ARRIVAL_DIFFERENCES`` at most instead of ``difference_step``.
+``cost="upstream"`` keeps upstream's cost (upstream's solver always has it).
 """
 
 from __future__ import annotations
@@ -107,12 +131,33 @@ BOUNDARY = 0.9
 NEWTON_DIFFERENCE = 1e-7
 #: Smallest dummy input of the closed-form start.
 TINY = 1e-12
-#: Speed error [m/s] and inputs below which the vehicle counts as parked.
-IDLE = 1e-3
-#: Cost a manoeuvre must save before a parked vehicle is set in motion again.
+#: Speed error [m/s] and first acceleration [m/s^2] below which the vehicle
+#: counts as standing and its plan is compared with other manoeuvres.
+SLOW = 0.02
+#: Controller time [s] between two such comparisons.
+SEARCH_PERIOD = 0.5
+#: Manoeuvres per direction (forward first, backward first) the descent starts from.
+SEARCH_STARTS = 3
+#: Cost a manoeuvre must save before a standing vehicle is set in motion again.
 ESCAPE_GAIN = 1e-3
-#: Input levels (share of the limits) of the manoeuvres a parked vehicle is compared with.
+#: Input levels (share of the limits) of the probed manoeuvres.
 ESCAPE_AMPLITUDES = (0.9, 0.6, 0.3, 0.15)
+COSTS = ("arrival", "upstream")
+#: Cheapest ``0.5 int(accel^2 + steer^2)`` that removes a lateral offset ``e``
+#: [m] within one horizon is ``LATERAL_TO_GO * e^(2/3)``, a heading error
+#: ``th`` [rad] ``YAW_TO_GO * th`` (measured with scipy for horizon_time 3 s,
+#: wheelbase 0.25 m; they scale as ``T^(-5/3) L^(2/3)`` and ``L / T``).
+LATERAL_TO_GO = 2.72
+YAW_TO_GO = 0.73
+LATERAL_POWER = 2.0 / 3.0
+#: The "arrival" cost charges this many times the cost to go.
+ARRIVAL_MARGIN = 2.0
+#: Errors [m], [rad] below which the "arrival" terms are quadratic.
+LATERAL_CORE = 0.05
+YAW_CORE = 0.05
+#: Largest forward-difference increments with the "arrival" cost: the tick [s]
+#: of the state/time difference and the step of the Jacobian-vector products.
+ARRIVAL_DIFFERENCES = (1e-5, 1e-6)
 RECOVERIES = ("none", "cold_start", "newton", "descent", "escape")
 
 
@@ -156,13 +201,35 @@ def predict(state, u1, u2, dt, wheelbase):
     return xs, ys, yaws, vs
 
 
+def _core_tail(e, k, delta, p):
+    """``k |e|^p``, quadratic inside ``|e| <= delta`` with value and slope
+    continuous: ``(value, slope)``."""
+    a = abs(e)
+    if a <= delta:
+        c = k * p * delta ** (p - 2.0)
+        return 0.5 * c * e * e, c * e
+    return (k * a ** p - k * delta ** p * (1.0 - 0.5 * p),
+            math.copysign(k * p * a ** (p - 1.0), e))
+
+
+def arrival_shape(horizon_time, wheelbase):
+    """Constants ``(k_lateral, k_yaw, stage weight)`` of the ``"arrival"`` cost."""
+    return (ARRIVAL_MARGIN * LATERAL_TO_GO * (3.0 / horizon_time) ** (5.0 / 3.0)
+            * (wheelbase / 0.25) ** (2.0 / 3.0),
+            ARRIVAL_MARGIN * YAW_TO_GO * (3.0 / horizon_time) * (wheelbase / 0.25),
+            1.0 / horizon_time)
+
+
 class Problem:
     """Constants of one controller update."""
 
     def __init__(self, reference, dt_horizon, wheelbase, max_accel, max_steer, phi_accel,
-                 phi_steer, steer_gradient, terminal_weight=1.0):
+                 phi_steer, steer_gradient, terminal_weight=1.0, shape=None):
         self.ref = reference
         self.w = terminal_weight
+        self.shape = shape  # None (upstream's cost) or arrival_shape()
+        self.q = 0.0 if shape is None else shape[2]
+        self.cr, self.sr = math.cos(reference[2]), math.sin(reference[2])
         self.dt = dt_horizon
         self.wb = wheelbase
         self.a_max = max_accel
@@ -179,18 +246,40 @@ class Problem:
         n, wb = len(u1), self.wb
         xs, ys, yaws, vs = predict(state, u1, u2, dt, wb)
         end = (xs[-1], ys[-1], yaws[-1], vs[-1])
-        w = self.w
-        l1, l2 = w * (end[0] - self.ref[0]), w * (end[1] - self.ref[1])
-        l3, l4 = w * (end[2] - self.ref[2]), w * (end[3] - self.ref[3])
+        self.terminal, (l1, l2, l3, l4) = self.penalty(end)
         lam3, lam4 = [0.0] * n, [0.0] * n
         lam3[-1], lam4[-1] = l3, l4
+        q, running = self.q, 0.0
         for i in range(n - 1, 0, -1):
             yaw, v = yaws[i], vs[i]
             tmp1 = - l1 * math.sin(yaw) * v + l2 * math.cos(yaw) * v
             tmp2 = l1 * math.cos(yaw) + l2 * math.sin(yaw) + l3 * math.sin(u2[i]) / wb
+            if q:
+                value, (g1, g2, g3, g4) = self.penalty((xs[i], ys[i], yaw, v))
+                running += q * value
+                l1, l2 = l1 + dt * q * g1, l2 + dt * q * g2
+                tmp1, tmp2 = tmp1 + q * g3, tmp2 + q * g4
             l3, l4 = l3 + dt * tmp1, l4 + dt * tmp2
             lam3[i - 1], lam4[i - 1] = l3, l4
+        self.running = running
         return end, vs, lam3, lam4
+
+    def penalty(self, at):
+        """State cost at ``at`` and its gradient: upstream's quadratic and, for
+        the ``"arrival"`` cost, the lateral and heading terms."""
+        w = self.w
+        ex, ey, eyaw, ev = (a - r for a, r in zip(at, self.ref, strict=True))
+        value = 0.5 * w * (ex * ex + ey * ey + eyaw * eyaw + ev * ev)
+        l1, l2, l3, l4 = w * ex, w * ey, w * eyaw, w * ev
+        if self.shape is not None:
+            extra, g = _core_tail(-self.sr * ex + self.cr * ey, self.shape[0], LATERAL_CORE,
+                                  LATERAL_POWER)
+            value += extra
+            l1, l2 = l1 - self.sr * g, l2 + self.cr * g
+            extra, g = _core_tail(eyaw, self.shape[1], YAW_CORE, 1.0)
+            value += extra
+            l3 += g
+        return value, (l1, l2, l3, l4)
 
     def residual(self, state, sol: np.ndarray, dt: float | None = None) -> np.ndarray:
         """Optimality residual ``F(U, x)``: per stage dH/du (4) and the constraints (2).
@@ -219,7 +308,7 @@ class Problem:
         is the same pair of scalar problems, solved in ``u = u_max sin(th)``,
         ``dummy = u_max cos(th) > 0``, ``mu = phi / (2 dummy)``.
         """
-        l3, l4 = self.w * (state[2] - self.ref[2]), self.w * (state[3] - self.ref[3])
+        _, (_, _, l3, l4) = self.penalty(state)
         c = l3 * state[3] / self.wb
         row = np.empty(STAGE)
         for k, (limit, phi) in enumerate(((self.a_max, self.phi_a), (self.s_max, self.phi_s))):
@@ -254,8 +343,7 @@ class Problem:
         sol = self.from_angles(theta)
         u1, u2 = sol[:, 0].tolist(), sol[:, 1].tolist()
         end, vs, lam3, lam4 = self._adjoint(state, u1, u2, dt)
-        terminal = 0.5 * self.w * sum((a - r) ** 2 for a, r in zip(end, self.ref, strict=True))
-        value = terminal / dt + float(np.sum(0.5 * (sol[:, 0] ** 2 + sol[:, 1] ** 2)
+        value = self.terminal / dt + self.running + float(np.sum(0.5 * (sol[:, 0] ** 2 + sol[:, 1] ** 2)
                                              - self.phi_a * sol[:, 2] - self.phi_s * sol[:, 3]))
         slope_a = sol[:, 0] + np.asarray(lam4)
         slope_s = sol[:, 1] + np.asarray(lam3) * np.asarray(vs[:-1]) / self.wb * np.cos(sol[:, 1])
@@ -424,32 +512,65 @@ def descend(problem, state, solution):
     return problem.from_angles(result.x)
 
 
-def escape(problem, state, solution, tol, limit, m):
-    """Leave a stationary point that is not the minimum.
-
-    With the vehicle at rest and every input zero, ``F = 0`` holds whenever the
-    remaining error is abeam (steering does nothing at standstill and
-    accelerating does not shorten the distance to first order), however large
-    that error is; the continuation method sits there for ever. Compare the
-    cost with that of go-and-stop manoeuvres (forward or backward, a constant
-    turn or an S-curve); if one is cheaper, descend on the cost from it and
-    polish with Newton. Returns ``(solution | None, f_norm, iterations)``.
-    """
-    n = len(solution)
-    here = problem.cost(state, _angles(problem, solution), problem.dt)[0]
+def _patterns(n):
+    """Unit manoeuvres ``(m, n, 2)``: go-and-stop either way at four input levels,
+    with a constant turn, an S-curve or straight."""
     go_stop = np.where(np.arange(n) < (n + 1) // 2, 1.0, -1.0)
-    best, best_cost = None, here - ESCAPE_GAIN / problem.dt
+    rows = []
     for amplitude in ESCAPE_AMPLITUDES:
         for accel in (go_stop, -go_stop):
-            for steer in (np.ones(n), -np.ones(n), go_stop, -go_stop):
-                theta = math.asin(amplitude) * np.column_stack([accel, steer]).ravel()
-                cost = problem.cost(state, theta, problem.dt)[0]
-                if cost < best_cost:
-                    best, best_cost = theta, cost
+            for steer in (np.ones(n), -np.ones(n), go_stop, -go_stop, np.zeros(n)):
+                rows.append(amplitude * np.column_stack([accel, steer]))
+    return np.array(rows)
+
+
+_PATTERN_CACHE = {}
+
+
+def probe(problem, state, n):
+    """Cost per unit step of every probed manoeuvre and their angles ``(m, 2 n)``."""
+    if n not in _PATTERN_CACHE:
+        _PATTERN_CACHE[n] = _patterns(n)
+    pat = _PATTERN_CACHE[n]
+    a, d = pat[:, :, 0] * problem.a_max, pat[:, :, 1] * problem.s_max
+    m, dt = len(pat), problem.dt
+    x, y = np.full(m, state[0]), np.full(m, state[1])
+    yaw, v = np.full(m, state[2]), np.full(m, state[3])
+    sin_d = np.sin(d)
+    def penalties(x, y, yaw, v):
+        return np.array([problem.penalty(at)[0] for at in zip(x, y, yaw, v, strict=True)])
+
+    running = np.zeros(m)
+    for i in range(n):
+        if i and problem.q:
+            running += problem.q * penalties(x, y, yaw, v)
+        x, y, yaw, v = (x + dt * np.cos(yaw) * v, y + dt * np.sin(yaw) * v,
+                        yaw + dt * v / problem.wb * sin_d[:, i], v + dt * a[:, i])
+    value = running + penalties(x, y, yaw, v) / dt + np.sum(
+        0.5 * (a * a + d * d) - problem.phi_a * np.sqrt(problem.a2 - a * a)
+        - problem.phi_s * np.sqrt(problem.s2 - d * d), axis=1)
+    return value, np.arcsin(pat).reshape(m, -1), pat[:, 0, 0] > 0.0
+
+
+def escape(problem, state, solution, tol, limit, m):
+    """Leave a solution that is not the minimum (see the module docstring).
+    Returns ``(solution | None, f_norm, iterations)``."""
+    n = len(solution)
+    here = problem.cost(state, _angles(problem, solution), problem.dt)[0]
+    bound = here - ESCAPE_GAIN / problem.dt
+    costs, thetas, forward = probe(problem, state, n)
+    order = np.argsort(costs)
+    picks = [int(i) for i in order if forward[i]][:SEARCH_STARTS] + \
+            [int(i) for i in order if not forward[i]][:SEARCH_STARTS]
+    best, best_cost = None, bound
+    for i in picks:
+        cand = descend(problem, state, problem.from_angles(thetas[i]))
+        cost = problem.cost(state, _angles(problem, cand), problem.dt)[0]
+        if cost < best_cost:
+            best, best_cost = cand, cost
     if best is None:
         return None, math.inf, 0
-    cand, fc, k = newton(problem, state, descend(problem, state, problem.from_angles(best)),
-                         tol, m)
+    cand, fc, k = newton(problem, state, best, tol, m)
     if fc <= limit and is_interior(cand):
         return cand, fc, k
     return None, math.inf, k
@@ -470,11 +591,14 @@ def recover(problem, state, solution, n, tol, limit, m):
         if fc <= limit and is_interior(cand):
             return cand, fc, total, how
         if problem.cos_power == 1 and problem.dt > 0.0:  # F is the gradient of the cost
-            base = cand if math.isfinite(fc) and is_interior(cand) else start
-            cand, fc, k = newton(problem, state, descend(problem, state, base), tol, m)
-            total += k
-            if fc <= limit and is_interior(cand):
-                return cand, fc, total, "descent" if how == "newton" else how
+            bases = [start]
+            if math.isfinite(fc) and is_interior(cand):
+                bases.insert(0, cand)
+            for base in bases:
+                cand, fc, k = newton(problem, state, descend(problem, state, base), tol, m)
+                total += k
+                if fc <= limit and is_interior(cand):
+                    return cand, fc, total, "descent" if how == "newton" else how
         if math.isfinite(fc):
             best = min(best, fc)
     return None, best, total, "none"
@@ -500,7 +624,7 @@ def robust_step(state, reference, solution, time, *, horizon, horizon_time, hori
 def _robust_step(state, reference, solution, time, *, horizon, dt, time_rate, residual_limit,
                  zeta, difference_step, horizon_time, horizon_gain, threshold, max_iterations,
                  wheelbase, max_accel, max_steer, phi_accel, phi_steer, steer_gradient,
-                 terminal_weight):
+                 terminal_weight, cost):
     """The update behind :func:`robust_step`.
 
     Returns ``(solution, command, current, f_norm, iterations, converged,
@@ -512,7 +636,8 @@ def _robust_step(state, reference, solution, time, *, horizon, dt, time_rate, re
     n, ht = horizon, difference_step
     hdt = horizon_step(time, horizon_time, horizon_gain, n)
     problem = Problem(reference, hdt, wheelbase, max_accel, max_steer, phi_accel, phi_steer,
-                      steer_gradient, terminal_weight)
+                      steer_gradient, terminal_weight,
+                      arrival_shape(horizon_time, wheelbase) if cost == "arrival" else None)
     size = n * STAGE
     m = size if max_iterations is None else min(max_iterations, size)
     recovery, total = "none", 0
@@ -528,8 +653,10 @@ def _robust_step(state, reference, solution, time, *, horizon, dt, time_rate, re
                 return (None, None, None, fn, total, False, hdt, recovery,
                         "no solution of the optimality condition was found at this state")
             f = problem.residual(state, solution)
-        if (problem.cos_power == 1 and hdt > 0.0 and abs(state[3] - reference[3]) <= IDLE
-                and float(np.abs(solution[:, :2]).max()) <= IDLE):
+        before = time - dt * time_rate
+        if (problem.cos_power == 1 and hdt > 0.0
+                and math.floor(time / SEARCH_PERIOD) != math.floor(before / SEARCH_PERIOD)
+                and abs(state[3] - reference[3]) <= SLOW and abs(solution[0, 0]) <= SLOW):
             cand, fc, k = escape(problem, state, solution, threshold, residual_limit, m)
             total += k
             if cand is not None:
@@ -538,6 +665,10 @@ def _robust_step(state, reference, solution, time, *, horizon, dt, time_rate, re
         current = solution
         x, y, yaw, v = state
         u1, u2 = float(current[0, 0]), float(current[0, 1])
+        # The "arrival" cost bends within centimetres: its differences are taken
+        # over increments that stay inside that range.
+        hj = min(ht, ARRIVAL_DIFFERENCES[1]) if cost == "arrival" else ht
+        ht = min(ht, ARRIVAL_DIFFERENCES[0]) if cost == "arrival" else ht
         ahead = [x + math.cos(yaw) * v * ht, y + math.sin(yaw) * v * ht,
                  yaw + v / wheelbase * math.sin(u2) * ht, v + u1 * ht]
         hdt_ahead = horizon_step(time + ht * time_rate, horizon_time, horizon_gain, n)
@@ -545,8 +676,8 @@ def _robust_step(state, reference, solution, time, *, horizon, dt, time_rate, re
         right = -zeta * f - ((f_xt - f) / ht)
 
         def matvec(direction):  # forward-difference Jacobian-vector product dF/dU . direction
-            return (problem.residual(ahead, current + (direction * ht).reshape(n, STAGE),
-                                     hdt_ahead) - f_xt) / ht
+            return (problem.residual(ahead, current + (direction * hj).reshape(n, STAGE),
+                                     hdt_ahead) - f_xt) / hj
 
         du, iterations, converged = _gmres_restarted(matvec, right, threshold, m)
         step = du.reshape(n, STAGE) * dt
@@ -561,7 +692,8 @@ def _robust_step(state, reference, solution, time, *, horizon, dt, time_rate, re
 
 def cgmres_step(state, reference, solution, time, *, dt, zeta, difference_step, horizon_time,
                 horizon_gain, threshold, max_iterations, wheelbase, max_accel, max_steer,
-                phi_accel, phi_steer, steer_gradient, gmres_update, terminal_weight=1.0):
+                phi_accel, phi_steer, steer_gradient, gmres_update, terminal_weight=1.0,
+                cost="upstream"):
     """One C/GMRES update without safeguards (``NMPCControllerCGMRES.calc_input``).
 
     Returns ``(solution, f_norm, iterations, converged, horizon_dt)``; the
@@ -571,7 +703,8 @@ def cgmres_step(state, reference, solution, time, *, dt, zeta, difference_step, 
     ht = difference_step
     horizon_dt = horizon_step(time, horizon_time, horizon_gain, n)
     problem = Problem(reference, horizon_dt, wheelbase, max_accel, max_steer, phi_accel,
-                      phi_steer, steer_gradient, terminal_weight)
+                      phi_steer, steer_gradient, terminal_weight,
+                      arrival_shape(horizon_time, wheelbase) if cost == "arrival" else None)
     x, y, yaw, v = state
     u1, u2 = float(solution[0, 0]), float(solution[0, 1])
     ahead = [x + math.cos(yaw) * v * ht, y + math.sin(yaw) * v * ht,

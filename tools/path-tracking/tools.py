@@ -599,7 +599,7 @@ def simulate(
 
 def _cgmres_params(horizon, zeta, difference_step, horizon_time, horizon_gain, threshold,
                    max_iterations, wheelbase, max_accel, max_steer, dummy_weights,
-                   residual_limit, terminal_weight, steer_gradient, gmres_update) -> dict:
+                   residual_limit, terminal_weight, steer_gradient, gmres_update, cost) -> dict:
     if int(horizon) != horizon or horizon < 1:
         raise ValueError("horizon must be an integer >= 1")
     check_positive(zeta=zeta, difference_step=difference_step, horizon_time=horizon_time,
@@ -620,6 +620,8 @@ def _cgmres_params(horizon, zeta, difference_step, horizon_time, horizon_gain, t
         raise ValueError(f"steer_gradient must be one of {', '.join(_cgmres.STEER_GRADIENTS)}")
     if gmres_update not in _cgmres.GMRES_UPDATES:
         raise ValueError(f"gmres_update must be one of {', '.join(_cgmres.GMRES_UPDATES)}")
+    if cost not in _cgmres.COSTS:
+        raise ValueError(f"cost must be one of {', '.join(_cgmres.COSTS)}")
     phi = as_state(dummy_weights, 2, "dummy_weights")
     if gmres_update == "exact" and min(phi) <= 0:
         raise ValueError("dummy_weights must be > 0")
@@ -631,7 +633,8 @@ def _cgmres_params(horizon, zeta, difference_step, horizon_time, horizon_gain, t
                 max_steer=float(max_steer), phi_accel=phi[0], phi_steer=phi[1],
                 residual_limit=float(residual_limit),
                 terminal_weight=float(terminal_weight), steer_gradient=steer_gradient,
-                gmres_update=gmres_update)
+                gmres_update=gmres_update,
+                cost="upstream" if gmres_update == "upstream" else cost)
 
 
 @tool(name="path-tracking.cgmres_nmpc",
@@ -659,11 +662,13 @@ def cgmres_nmpc(
     terminal_weight: float = 1.0,
     steer_gradient: str = "exact",
     gmres_update: str = "exact",
+    cost: str = "arrival",
 ) -> CgmresCommand:
     """One continuation/GMRES update of a nonlinear MPC for the model
     ``x' = v cos(yaw)``, ``y' = v sin(yaw)``, ``yaw' = v / wheelbase * sin(steer)``,
-    ``v' = accel``; the cost is ``0.5 terminal_weight |x_N - reference|^2`` at
-    the end of the horizon plus ``0.5 (accel^2 + steer^2)`` along it.
+    ``v' = accel``. Upstream's cost is ``0.5 terminal_weight |x_N - reference|^2``
+    at the end of the horizon plus ``0.5 (accel^2 + steer^2)`` along it; the
+    default ``cost="arrival"`` adds what makes the vehicle arrive (see ``cost``).
 
     By default the command is the first stage of a solution whose optimality
     error at ``state`` is at most ``residual_limit`` (the incoming solution,
@@ -690,9 +695,10 @@ def cgmres_nmpc(
         zeta: Stabilisation gain [1/s] of the continuation method;
             ``zeta * dt <= 1`` is advisable.
         difference_step: Forward-difference tick [s] of the Jacobian-vector
-            products.
-        threshold: GMRES residual norm at which the linear solve stops, and
-            the optimality error a correction aims for.
+            products; with ``cost="arrival"`` the default solver uses at
+            most 1e-5 (1e-6 for the products).
+        threshold: GMRES residual norm at which the linear solve stops; a
+            correction aims for the larger of it and ``residual_limit / 10``.
         max_iterations: GMRES iterations per cycle; default ``6 * horizon``
             (the size of the system, i.e. full GMRES). Smaller values
             restart (default) or truncate (``gmres_update="upstream"``).
@@ -708,16 +714,23 @@ def cgmres_nmpc(
             ``state`` above which it is corrected (Newton, then a descent
             on the cost, then a cold start) before predicting. Ignored by
             ``gmres_update="upstream"``.
-        terminal_weight: Weight of the terminal state error against the
-            inputs (upstream: 1). With 1 the vehicle parks beside the
-            reference, mostly within 0.5 m, because the remaining error is
-            worth less than the inputs that would remove it; 10 brings most
-            starts within 0.1 m at the price of more corrections.
+        terminal_weight: Weight of the quadratic state error against the
+            inputs (upstream: 1).
         steer_gradient: ``"exact"``, or ``"upstream"`` for PythonRobotics'
             ``cos(steer)**2`` in dH/d(steer).
         gmres_update: ``"exact"`` (safeguarded C/GMRES), or ``"upstream"``
             for PythonRobotics' solver: its start, its update rule and no
             safeguards.
+        cost: ``"arrival"`` charges the state error ``E`` at the end of the
+            horizon and, weighted ``1 / horizon_time``, along it, where
+            ``E`` is upstream's ``0.5 terminal_weight |x - reference|^2``
+            plus ``k |lateral offset|^(2/3)`` and ``k' |heading error|``
+            (lateral: across the reference heading; both quadratic below
+            0.05 m / 0.05 rad), twice what the inputs to remove such an
+            error cost. ``"upstream"`` is PythonRobotics' cost, the
+            terminal quadratic alone, with which the vehicle parks beside
+            the reference. Ignored by ``gmres_update="upstream"`` (always
+            upstream's cost).
     """
     st = as_state(state)
     ref = as_state(reference, 4, "reference")
@@ -729,7 +742,7 @@ def cgmres_nmpc(
     params = _cgmres_params(horizon, zeta, difference_step, horizon_time, horizon_gain,
                             threshold, max_iterations, wheelbase, max_accel, max_steer,
                             dummy_weights, residual_limit, terminal_weight, steer_gradient,
-                            gmres_update)
+                            gmres_update, cost)
     n = params.pop("horizon")
     limit = params.pop("residual_limit")
     sol = None
@@ -794,6 +807,7 @@ def cgmres_simulate(
     terminal_weight: float = 1.0,
     steer_gradient: str = "exact",
     gmres_update: str = "exact",
+    cost: str = "arrival",
 ) -> CgmresRollout:
     """Run ``path-tracking.cgmres_nmpc`` in closed loop from a cold start.
 
@@ -833,6 +847,7 @@ def cgmres_simulate(
             ``cgmres_nmpc``).
         steer_gradient: ``"exact"`` or ``"upstream"`` (see ``cgmres_nmpc``).
         gmres_update: ``"exact"`` or ``"upstream"`` (see ``cgmres_nmpc``).
+        cost: ``"arrival"`` or ``"upstream"`` (see ``cgmres_nmpc``).
     """
     st = as_state(initial_state, 4, "initial_state")
     ref = as_state(reference, 4, "reference")
@@ -843,7 +858,7 @@ def cgmres_simulate(
     params = _cgmres_params(horizon, zeta, difference_step, horizon_time, horizon_gain,
                             threshold, max_iterations, wheelbase, max_accel, max_steer,
                             dummy_weights, residual_limit, terminal_weight, steer_gradient,
-                            gmres_update)
+                            gmres_update, cost)
     states, commands, f_norms, solution, why, counts = _cgmres.simulate(
         st, ref, int(steps), float(dt), float(time_scale), params)
     ok = why == "ok"

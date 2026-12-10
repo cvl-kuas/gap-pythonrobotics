@@ -119,9 +119,10 @@ out = ctx.tool("path-tracking.cgmres_simulate", initial_state=[-4.5, -2.5, 0.785
   `dynamic_window` for reactive goal seeking among obstacle points (lidar
   hits) without a global path.
 - `cgmres_nmpc` to regulate a small car to a state (position, heading and
-  speed together) at a 100 Hz rate without a QP solver: one update is a few
-  dozen model rollouts. Check with `cgmres_simulate` where it parks from
-  your start (see Gotchas).
+  speed together) without a QP solver: it arrives within 2 cm and 0.01 rad
+  from every start tried up to 100 m away, reversing and shuffling sideways
+  where it has to. Check your start and timing with `cgmres_simulate` (see
+  Gotchas for the cost per update).
 - `simulate` to compare controllers or validate gains on a path before
   commanding hardware.
 
@@ -132,10 +133,10 @@ out = ctx.tool("path-tracking.cgmres_simulate", initial_state=[-4.5, -2.5, 0.785
 - Manipulator trajectory tracking or anything not planar.
 - High-speed driving where tyre slip matters: every law here assumes the
   kinematic (no-slip) bicycle or unicycle.
-- `cgmres_nmpc` for following a path, around obstacles, for parking to
-  better than a few decimetres, or from hundreds of metres away: it only
-  knows a terminal state and trades the last of the error against input
-  effort (see Gotchas). Use `mpc_speed_steer` or `move_to_pose` there.
+- `cgmres_nmpc` for following a path, around obstacles, from hundreds of
+  metres away, or where a speed limit matters: it only knows a target state
+  and input limits (see Gotchas). Use `mpc_speed_steer` or `move_to_pose`
+  there.
 - `dynamic_window` as a global planner: it is greedy and gets trapped in
   concave obstacles.
 
@@ -198,37 +199,69 @@ out = ctx.tool("path-tracking.cgmres_simulate", initial_state=[-4.5, -2.5, 0.785
   multiplier; a solution whose optimality error at the measured state exceeds
   `residual_limit` is corrected by Newton (`"newton"`), then by a descent on
   the cost (`"descent"`), then from a cold start, before it is predicted on.
-  Measured on upstream's demo start: `dt` 0.002–0.05 s, `horizon` 3–40,
-  `horizon_time` 0.5–8 s, `zeta` 10–200 and `time_scale` 0.5–20 all run to
-  the end with `max_f_norm <= 0.1` and every command inside the limits
-  (before: divergence at `dt >= 0.02`, `horizon = 40`, `horizon_time = 8`,
-  `zeta = 200`, `time_scale >= 10`); with `horizon <= 5` or
-  `horizon_time = 0.5` it parks 0.10–0.34 m off. Over 288 starts 1–10 m from the
-  reference (4 bearings x 6 headings x speeds 0, ±1 m/s, 30 s each) none
-  fails (before: 88 diverged).
-- `cgmres_nmpc` **parks beside the reference, not on it.** The cost is
-  upstream's `0.5 |x_N - ref|^2 + 0.5 ∫(accel² + steer²)`: once the vehicle
-  stands with the reference abeam, removing the rest costs more input than
-  it is worth, and `ok` stays `True`. Of those 288 starts 166 end within
-  0.1 m, 236 within 0.25 m, 274 within 0.5 m, 286 within 1 m (speed
-  below 1 mm/s); from 20 m it parks 0.16–0.28 m off. `terminal_weight=10`
-  gives 266 / 278 / 282 / 284 at 7 times as many corrections. What is left
-  beyond 0.5 m are starts 1 m from the reference (they end 0.6–1 m off) and,
-  with weight 1, the two at rest 3 m abeam. Check `position_error`, not
-  only `ok`.
-- `cgmres_nmpc` at rest with the reference exactly abeam satisfies the
-  optimality condition with zero inputs (steering does nothing at
-  standstill). A parked vehicle is therefore compared with go-and-stop
-  manoeuvres and set in motion when one is cheaper (`recovery: "escape"`);
-  that works from `[0, 5, 0, 0]` and `[0, 10, 0, 0]` but no probed manoeuvre
-  is cheaper from `[0, 3, 0, 0]` or `[0, 1, 0, 0]`, which never move
-  (upstream's controller does not either).
-  Parked on the reference this probe costs 32 extra rollouts per call.
+  Measured on upstream's demo start with the default cost: `dt` 0.002–0.05 s,
+  `horizon` 3–40, `horizon_time` 0.5–8 s, `zeta` 10–200, `time_scale`
+  0.5–20, `max_iterations` 5–20 and wheel bases to 1 m all run to the end
+  with `max_f_norm <= 0.1`, every command inside the limits, and end within
+  0.03 m of the reference (`horizon = 3`: 0.083 m).
+- `cgmres_nmpc` **cost** (`cost="arrival"`, the default). Upstream's cost,
+  `0.5 |x_N - ref|^2 + 0.5 ∫(accel² + steer²)`, makes the vehicle park beside
+  the reference, and that is the optimum of that problem, not a solver fault
+  (checked with scipy on the same discretised problem: at rest with the
+  reference 1 m abeam the global optimum is to stay; with the terminal
+  weight at 10 it still is at 0.5 m, at 100 at 0.05 m). A car cannot move
+  sideways: the cheapest inputs that remove a lateral offset `e` in one
+  horizon cost `2.72 e^(2/3)` and a heading error `th` costs `0.73 th`
+  (measured), which no quadratic weight outbids for small errors; and since
+  waiting costs nothing, a plan may start with zero inputs for ever.
+  `"arrival"` charges, at the end of the horizon and (weighted
+  `1 / horizon_time`) along it, upstream's quadratic plus
+  `k |lateral offset|^(2/3) + k' |heading error|` at twice those costs to go
+  (quadratic below 0.05 m / 0.05 rad; lateral = across the reference
+  heading). `cost="upstream"` restores PythonRobotics' cost.
+
+  288 starts 1–10 m from the reference (4 bearings x 6 headings x speeds 0,
+  ±1 m/s), 3000 steps of 0.01 s each, final distance to the reference:
+
+  | | within 0.1 m at < 0.05 m/s | <= 0.25 m | <= 0.5 m | <= 1 m | > 1 m | median / max [m] | max heading error [rad] | corrected steps |
+  |---|---|---|---|---|---|---|---|---|
+  | before (upstream's cost) | 166 | 236 | 274 | 286 | 2 | 0.091 / 3.0 | 0.277 | 0.6 % |
+  | `cost="upstream"` now | 168 | 238 | 276 | 288 | 0 | 0.086 / 1.0 | 0.277 | 0.6 % |
+  | `cost="arrival"` (default) | 288 | 288 | 288 | 288 | 0 | 0.005 / 0.015 | 0.004 | 5.5 % |
+
+  No failure, no command outside the limits (`max |accel|` 1.0, `max |steer|`
+  0.785), `max_f_norm` 0.1 and no start ending further away than it began in
+  any row. With the default the vehicle is within 0.1 m for good after 6.8 s
+  (median; 10.0 s for 90 %); at rest with the reference 0.3, 1, 2 and 3 m
+  exactly abeam it ends 0.011, 0.008, 0.008 and 0.008 m off (before: it never
+  moved), upstream's demo start 0.001 m, starts 20 m and two of three 100 m
+  away below 0.001 m. Not solved: from `[100, 100, 2, 1]` the run fails
+  cleanly after 15 s, 17 m out at 12.5 m/s (there is no speed limit, and no
+  solution of the optimality condition was found); `horizon = 3` ends 0.083 m
+  off; the residual 0.5–1.5 cm is the quadratic core of the lateral term.
+- `cgmres_nmpc` **cost per update** (one core, Python, 9 starts x 2500
+  steps): mean 1.7 ms with the default cost against 1.0 ms before and 0.7 ms
+  with `cost="upstream"`; median 0.35 ms, but 8 % of the updates need a
+  correction (90th percentile 5 ms, 99th 19 ms, worst 200 ms), mostly while
+  the vehicle turns onto the reference line with saturated inputs, where the
+  prediction of the continuation method is poor. Those updates exceed a
+  10 ms control period in this implementation; `horizon = 40` costs about
+  60 ms per update.
+- `cgmres_nmpc` plan search: at rest with the reference exactly abeam the
+  optimality condition holds with zero inputs (steering does nothing at
+  standstill). Every 0.5 s of controller time a vehicle that stands (speed
+  error and first acceleration below 0.02) has its plan compared with the
+  minima a descent reaches from six go-and-stop manoeuvres and takes the
+  cheapest (`recovery: "escape"`). A vehicle parked on the reference pays
+  for this search (six descents, tens of ms) twice a second. With
+  `cost="upstream"` the search sets `[0, 3, 0, 0]` in motion (it then parks
+  0.24 m off) and leaves `[0, 1, 0, 0]` where it is, which is that cost's
+  optimum; upstream's own controller moves from neither.
 - `cgmres_nmpc` returns `ok: False` (zero command, `reason`) only when no
   solution of the optimality condition is found: measured from 1 km away
-  after 2.8 s and from 10 km after 0.15 s (the inputs saturate so deeply
-  that the dummy inputs vanish), or for a non-finite problem (a speed of
-  1e150). From 100 m it was still running without failure after 30 s.
+  after 1.8 s and from 10 km after 0.14 s (the inputs saturate so deeply
+  that the dummy inputs vanish), from `[100, 100, 2, 1]` after 15 s, or for
+  a non-finite problem (a speed of 1e150).
 - `cgmres_nmpc` limits (`max_accel`, `max_steer`) are equality constraints
   with dummy inputs, exact only when `f_norm` is 0; the returned command is
   clipped to them (the clip is bounded by `sqrt(max² + f_norm) - max`).
@@ -241,11 +274,15 @@ out = ctx.tool("path-tracking.cgmres_simulate", initial_state=[-4.5, -2.5, 0.785
   (inputs and dummies 1, multipliers 0), its GMRES update (one Krylov column
   too few, the previous iteration's coefficients; the optimality error stalls
   at 0.07) and no safeguards: the command is `solution[0][:2]`, unclipped
-  (1.96 m/s² in the demo), and a solution leaving `±1e3` is `ok: False`.
+  (1.96 m/s² in the demo), and a solution leaving `±1e3` is `ok: False`; it
+  always has upstream's cost (`cost` is ignored).
   With both set and `cgmres_simulate(time_scale=10)` (upstream's demo runs
   the controller clock ten times faster than its 0.01 s plant step) the port
   reproduces PythonRobotics, including its blow-up from
-  `[5, -5, 3, 0.5]` at step 15, where the default now parks 0.17 m off.
+  `[5, -5, 3, 0.5]` at step 15, from where the default arrives (0.006 m off
+  after 15 s), and its parking 0.32 m beside the reference from
+  `[1, 0, 0.785, 0]`, where `cost="upstream"` with the default solver parks
+  0.26 m off and the default 0.007 m.
 - `cgmres_simulate` always runs `steps` steps (no early stop, as upstream)
   and keeps every `record_every`-th row (`max_f_norm` covers all of them);
   `reached` only judges the final state. The terminal yaw error is not
