@@ -1,0 +1,195 @@
+{
+  "version": 3,
+  "meta": {
+    "name": "cover_room",
+    "description": "Occupancy grid from the mapping tools, a Spiral-STC tour, and a wavefront sweep when the tour leaves too many cells out."
+  },
+  "nodes": {
+    "cover": {
+      "type": "subgraph",
+      "ref": "cover_sg"
+    },
+    "done": {
+      "type": "end",
+      "status": "success"
+    },
+    "abort": {
+      "type": "end",
+      "status": "failure"
+    }
+  },
+  "edges": [
+    [
+      "START",
+      "cover"
+    ]
+  ],
+  "conditional_edges": {
+    "cover": {
+      "router_field": "exit",
+      "mapping": {
+        "closed_tour": "done",
+        "swept": "done",
+        "unreachable": "abort",
+        "error": "abort"
+      }
+    }
+  },
+  "subgraphs": {
+    "cover_sg": {
+      "skill": "generic",
+      "inputs": {},
+      "outputs": {},
+      "nodes": {
+        "map": {
+          "type": "script",
+          "inputs": {
+            "width": 24,
+            "height": 20,
+            "resolution": 0.5,
+            "center": [
+              6.0,
+              5.0
+            ],
+            "polygons": [
+              [
+                [
+                  3.2,
+                  2.7
+                ],
+                [
+                  8.3,
+                  3.4
+                ],
+                [
+                  7.6,
+                  6.7
+                ],
+                [
+                  3.0,
+                  5.1
+                ]
+              ]
+            ],
+            "inflate_cells": 1
+          },
+          "script": "scripts/build_map.py"
+        },
+        "tour": {
+          "type": "tool",
+          "inputs": {
+            "grid": {
+              "$ref": "map.grid"
+            },
+            "origin": {
+              "$ref": "map.origin"
+            },
+            "resolution": 0.5,
+            "start": [
+              0.25,
+              0.25
+            ]
+          },
+          "tool": "coverage-planning.spiral_spanning_tree"
+        },
+        "check": {
+          "type": "script",
+          "inputs": {
+            "coverage_ratio": {
+              "$ref": "tour.coverage_ratio"
+            },
+            "n_free": {
+              "$ref": "tour.n_free"
+            },
+            "n_covered": {
+              "$ref": "tour.n_covered"
+            },
+            "required": 0.95
+          },
+          "script": "scripts/check.py"
+        },
+        "closed_tour": {
+          "type": "noop"
+        },
+        "sweep": {
+          "type": "tool",
+          "inputs": {
+            "grid": {
+              "$ref": "map.grid"
+            },
+            "origin": {
+              "$ref": "map.origin"
+            },
+            "resolution": 0.5,
+            "start": [
+              0.25,
+              0.25
+            ],
+            "goal": [
+              0.25,
+              0.25
+            ]
+          },
+          "tool": "coverage-planning.wavefront"
+        },
+        "swept": {
+          "type": "noop"
+        },
+        "unreachable": {
+          "type": "noop"
+        }
+      },
+      "edges": [
+        [
+          "START",
+          "map"
+        ],
+        [
+          "map",
+          "tour"
+        ],
+        [
+          "tour",
+          "check"
+        ],
+        [
+          "closed_tour",
+          "END"
+        ],
+        [
+          "swept",
+          "END"
+        ],
+        [
+          "unreachable",
+          "END"
+        ]
+      ],
+      "conditional_edges": {
+        "check": {
+          "router_field": "enough",
+          "mapping": {
+            "True": "closed_tour",
+            "False": "sweep"
+          }
+        },
+        "sweep": {
+          "router_field": "found",
+          "mapping": {
+            "True": "swept",
+            "False": "unreachable"
+          }
+        }
+      },
+      "exit": {
+        "router_field": null,
+        "success_values": [
+          "closed_tour",
+          "swept",
+          "unreachable"
+        ]
+      },
+      "on_error": "error"
+    }
+  }
+}

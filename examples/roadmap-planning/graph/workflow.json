@@ -1,0 +1,205 @@
+{
+  "version": 3,
+  "meta": {
+    "name": "patrol_tour",
+    "description": "Visibility road map from stop to stop, a cubic spline through the tour, and a pure-pursuit drive along it."
+  },
+  "nodes": {
+    "patrol": {
+      "type": "subgraph",
+      "ref": "patrol_sg"
+    },
+    "done": {
+      "type": "end",
+      "status": "success"
+    },
+    "abort": {
+      "type": "end",
+      "status": "failure"
+    }
+  },
+  "edges": [
+    [
+      "START",
+      "patrol"
+    ]
+  ],
+  "conditional_edges": {
+    "patrol": {
+      "router_field": "exit",
+      "mapping": {
+        "patrolled": "done",
+        "blocked": "abort",
+        "not_finished": "abort",
+        "error": "abort"
+      }
+    }
+  },
+  "subgraphs": {
+    "patrol_sg": {
+      "skill": "generic",
+      "inputs": {},
+      "outputs": {},
+      "nodes": {
+        "tour": {
+          "type": "script",
+          "inputs": {
+            "stops": [
+              [
+                10.0,
+                10.0
+              ],
+              [
+                50.0,
+                50.0
+              ],
+              [
+                55.0,
+                12.0
+              ],
+              [
+                10.0,
+                10.0
+              ]
+            ],
+            "obstacles": [
+              [
+                [
+                  20.0,
+                  20.0
+                ],
+                [
+                  30.0,
+                  20.0
+                ],
+                [
+                  15.0,
+                  30.0
+                ]
+              ],
+              [
+                [
+                  40.0,
+                  50.0
+                ],
+                [
+                  45.0,
+                  40.0
+                ],
+                [
+                  50.0,
+                  20.0
+                ],
+                [
+                  40.0,
+                  40.0
+                ]
+              ],
+              [
+                [
+                  20.0,
+                  40.0
+                ],
+                [
+                  30.0,
+                  45.0
+                ],
+                [
+                  30.0,
+                  60.0
+                ],
+                [
+                  20.0,
+                  50.0
+                ]
+              ]
+            ],
+            "expand_distance": 8.0,
+            "min_clearance": 3.0,
+            "spacing": 4.0
+          },
+          "script": "scripts/patrol.py"
+        },
+        "spline": {
+          "type": "tool",
+          "inputs": {
+            "waypoints": {
+              "$ref": "tour.path"
+            },
+            "ds": 0.5
+          },
+          "tool": "curve-paths.cubic_spline"
+        },
+        "blocked": {
+          "type": "noop"
+        },
+        "drive": {
+          "type": "tool",
+          "inputs": {
+            "controller": "pure_pursuit",
+            "path": {
+              "$ref": "spline.path"
+            },
+            "target_speed": 3.0,
+            "wheelbase": 1.0,
+            "max_time": 200.0
+          },
+          "tool": "path-tracking.simulate"
+        },
+        "patrolled": {
+          "type": "noop"
+        },
+        "not_finished": {
+          "type": "noop"
+        }
+      },
+      "edges": [
+        [
+          "START",
+          "tour"
+        ],
+        [
+          "spline",
+          "drive"
+        ],
+        [
+          "blocked",
+          "END"
+        ],
+        [
+          "patrolled",
+          "END"
+        ],
+        [
+          "not_finished",
+          "END"
+        ]
+      ],
+      "conditional_edges": {
+        "tour": {
+          "router_field": "found",
+          "mapping": {
+            "True": "spline",
+            "False": "blocked"
+          }
+        },
+        "drive": {
+          "router_field": "reached_goal",
+          "mapping": {
+            "True": "patrolled",
+            "False": "not_finished"
+          }
+        }
+      },
+      "exit": {
+        "router_field": null,
+        "success_values": [
+          "blocked",
+          "patrolled",
+          "not_finished"
+        ]
+      },
+      "on_error": "error"
+    }
+  }
+}

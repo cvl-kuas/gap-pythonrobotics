@@ -397,7 +397,8 @@ def draw_graph(workflow_json: Path, png: Path, ran: list[str] | None = None,
                                     boxstyle="round,pad=0.02,rounding_size=0.08",
                                     fc=fill, ec="black", lw=1.0))
         ax.text(cx, cy + 0.12, label, ha="center", va="center", fontsize=8, weight="bold")
-        ax.text(cx, cy - 0.14, sub, ha="center", va="center", fontsize=6.5, style="italic")
+        ax.text(cx, cy - 0.14, sub, ha="center", va="center", style="italic",
+                fontsize=min(6.5, 6.5 * 27 / max(len(sub), 1)))   # shrink long tool names to fit
 
     def arrow(a, b, label="", dotted=False, rad=0.0):
         (x0, y0), (x1, y1) = a, b

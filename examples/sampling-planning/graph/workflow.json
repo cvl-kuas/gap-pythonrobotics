@@ -1,0 +1,173 @@
+{
+  "version": 3,
+  "meta": {
+    "name": "park_with_fallback",
+    "description": "Forward-only Dubins RRT* into a parking bay, falling back to Reeds-Shepp RRT* (reversing allowed)."
+  },
+  "nodes": {
+    "park": {
+      "type": "subgraph",
+      "ref": "park_sg"
+    },
+    "done": {
+      "type": "end",
+      "status": "success"
+    },
+    "abort": {
+      "type": "end",
+      "status": "failure"
+    }
+  },
+  "edges": [
+    [
+      "START",
+      "park"
+    ]
+  ],
+  "conditional_edges": {
+    "park": {
+      "router_field": "exit",
+      "mapping": {
+        "forward_only": "done",
+        "with_reversing": "done",
+        "no_path": "abort",
+        "error": "abort"
+      }
+    }
+  },
+  "subgraphs": {
+    "park_sg": {
+      "skill": "generic",
+      "inputs": {},
+      "outputs": {},
+      "nodes": {
+        "forward": {
+          "type": "tool",
+          "inputs": {
+            "start": [
+              2.0,
+              3.5,
+              0.0
+            ],
+            "goal": [
+              6.0,
+              0.9,
+              1.5707963267948966
+            ],
+            "bounds": [
+              0.0,
+              0.0,
+              12.0,
+              6.0
+            ],
+            "obstacles": [
+              [
+                4.5,
+                0.9,
+                0.9
+              ],
+              [
+                7.5,
+                0.9,
+                0.9
+              ]
+            ],
+            "robot_radius": 0.4,
+            "seed": 0,
+            "max_iter": 150
+          },
+          "tool": "sampling-planning.rrt_star_dubins"
+        },
+        "forward_only": {
+          "type": "noop"
+        },
+        "reversing": {
+          "type": "tool",
+          "inputs": {
+            "start": [
+              2.0,
+              3.5,
+              0.0
+            ],
+            "goal": [
+              6.0,
+              0.9,
+              1.5707963267948966
+            ],
+            "bounds": [
+              0.0,
+              0.0,
+              12.0,
+              6.0
+            ],
+            "obstacles": [
+              [
+                4.5,
+                0.9,
+                0.9
+              ],
+              [
+                7.5,
+                0.9,
+                0.9
+              ]
+            ],
+            "robot_radius": 0.4,
+            "seed": 0,
+            "max_iter": 60
+          },
+          "tool": "sampling-planning.rrt_star_reeds_shepp"
+        },
+        "with_reversing": {
+          "type": "noop"
+        },
+        "no_path": {
+          "type": "noop"
+        }
+      },
+      "edges": [
+        [
+          "START",
+          "forward"
+        ],
+        [
+          "forward_only",
+          "END"
+        ],
+        [
+          "with_reversing",
+          "END"
+        ],
+        [
+          "no_path",
+          "END"
+        ]
+      ],
+      "conditional_edges": {
+        "forward": {
+          "router_field": "found",
+          "mapping": {
+            "True": "forward_only",
+            "False": "reversing"
+          }
+        },
+        "reversing": {
+          "router_field": "found",
+          "mapping": {
+            "True": "with_reversing",
+            "False": "no_path"
+          }
+        }
+      },
+      "exit": {
+        "router_field": null,
+        "success_values": [
+          "forward_only",
+          "with_reversing",
+          "no_path"
+        ]
+      },
+      "on_error": "error"
+    }
+  }
+}
