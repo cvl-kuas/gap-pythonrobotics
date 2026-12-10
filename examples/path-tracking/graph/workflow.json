@@ -1,0 +1,248 @@
+{
+  "version": 3,
+  "meta": {
+    "name": "check_then_drive",
+    "description": "Spline through waypoints, validate a steering controller with a closed-loop rollout (LQR, falling back to pure pursuit), then run the control loop with the step tool."
+  },
+  "nodes": {
+    "track": {
+      "type": "subgraph",
+      "ref": "track_sg"
+    },
+    "done": {
+      "type": "end",
+      "status": "success"
+    },
+    "abort": {
+      "type": "end",
+      "status": "failure"
+    }
+  },
+  "edges": [
+    [
+      "START",
+      "track"
+    ]
+  ],
+  "conditional_edges": {
+    "track": {
+      "router_field": "exit",
+      "mapping": {
+        "drove_lqr": "done",
+        "drove_pp": "done",
+        "no_controller": "abort",
+        "error": "abort"
+      }
+    }
+  },
+  "subgraphs": {
+    "track_sg": {
+      "skill": "generic",
+      "inputs": {},
+      "outputs": {},
+      "nodes": {
+        "spline": {
+          "type": "tool",
+          "inputs": {
+            "waypoints": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                20.0,
+                -6.0
+              ],
+              [
+                38.0,
+                6.0
+              ],
+              [
+                55.0,
+                2.0
+              ],
+              [
+                62.0,
+                -14.0
+              ],
+              [
+                45.0,
+                -24.0
+              ],
+              [
+                25.0,
+                -20.0
+              ]
+            ],
+            "ds": 0.5
+          },
+          "tool": "curve-paths.cubic_spline"
+        },
+        "check_lqr": {
+          "type": "tool",
+          "inputs": {
+            "controller": "lqr_steer",
+            "path": {
+              "$ref": "spline.path"
+            },
+            "yaw": {
+              "$ref": "spline.yaw"
+            },
+            "curvature": {
+              "$ref": "spline.curvature"
+            },
+            "initial_state": [
+              0.0,
+              3.0,
+              0.0,
+              0.0
+            ],
+            "target_speed": 2.7777777777777777,
+            "wheelbase": 2.5,
+            "max_steer": 0.7853981633974483
+          },
+          "tool": "path-tracking.simulate"
+        },
+        "check_pp": {
+          "type": "tool",
+          "inputs": {
+            "controller": "pure_pursuit",
+            "path": {
+              "$ref": "spline.path"
+            },
+            "yaw": {
+              "$ref": "spline.yaw"
+            },
+            "curvature": {
+              "$ref": "spline.curvature"
+            },
+            "initial_state": [
+              0.0,
+              3.0,
+              0.0,
+              0.0
+            ],
+            "target_speed": 2.7777777777777777,
+            "wheelbase": 2.5,
+            "max_steer": 0.7853981633974483
+          },
+          "tool": "path-tracking.simulate"
+        },
+        "drive_lqr": {
+          "type": "script",
+          "inputs": {
+            "controller": "lqr_steer",
+            "path": {
+              "$ref": "spline.path"
+            },
+            "yaw": {
+              "$ref": "spline.yaw"
+            },
+            "curvature": {
+              "$ref": "spline.curvature"
+            },
+            "initial_state": [
+              0.0,
+              3.0,
+              0.0,
+              0.0
+            ],
+            "target_speed": 2.7777777777777777,
+            "wheelbase": 2.5,
+            "max_steer": 0.7853981633974483
+          },
+          "script": "scripts/drive.py"
+        },
+        "drive_pp": {
+          "type": "script",
+          "inputs": {
+            "controller": "pure_pursuit",
+            "path": {
+              "$ref": "spline.path"
+            },
+            "yaw": {
+              "$ref": "spline.yaw"
+            },
+            "curvature": {
+              "$ref": "spline.curvature"
+            },
+            "initial_state": [
+              0.0,
+              3.0,
+              0.0,
+              0.0
+            ],
+            "target_speed": 2.7777777777777777,
+            "wheelbase": 2.5,
+            "max_steer": 0.7853981633974483
+          },
+          "script": "scripts/drive.py"
+        },
+        "drove_lqr": {
+          "type": "noop"
+        },
+        "no_controller": {
+          "type": "noop"
+        },
+        "drove_pp": {
+          "type": "noop"
+        }
+      },
+      "edges": [
+        [
+          "drove_lqr",
+          "END"
+        ],
+        [
+          "no_controller",
+          "END"
+        ],
+        [
+          "drove_pp",
+          "END"
+        ],
+        [
+          "drive_lqr",
+          "drove_lqr"
+        ],
+        [
+          "drive_pp",
+          "drove_pp"
+        ],
+        [
+          "START",
+          "spline"
+        ],
+        [
+          "spline",
+          "check_lqr"
+        ]
+      ],
+      "conditional_edges": {
+        "check_lqr": {
+          "router_field": "reached_goal",
+          "mapping": {
+            "True": "drive_lqr",
+            "False": "check_pp"
+          }
+        },
+        "check_pp": {
+          "router_field": "reached_goal",
+          "mapping": {
+            "True": "drive_pp",
+            "False": "no_controller"
+          }
+        }
+      },
+      "exit": {
+        "router_field": null,
+        "success_values": [
+          "drove_lqr",
+          "no_controller",
+          "drove_pp"
+        ]
+      },
+      "on_error": "error"
+    }
+  }
+}
