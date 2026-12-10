@@ -1,0 +1,316 @@
+{
+  "version": 3,
+  "meta": {
+    "name": "follow_lane_or_stop",
+    "description": "Frenet planning cycle by cycle along a lane; when no candidate is feasible, one stopping trajectory from the last good state."
+  },
+  "nodes": {
+    "lane": {
+      "type": "subgraph",
+      "ref": "lane_sg"
+    },
+    "done": {
+      "type": "end",
+      "status": "success"
+    },
+    "abort": {
+      "type": "end",
+      "status": "failure"
+    }
+  },
+  "edges": [
+    [
+      "START",
+      "lane"
+    ]
+  ],
+  "conditional_edges": {
+    "lane": {
+      "router_field": "exit",
+      "mapping": {
+        "arrived": "done",
+        "stopped": "done",
+        "no_stop": "abort",
+        "error": "abort"
+      }
+    }
+  },
+  "subgraphs": {
+    "lane_sg": {
+      "skill": "generic",
+      "inputs": {},
+      "outputs": {},
+      "nodes": {
+        "densify": {
+          "type": "tool",
+          "inputs": {
+            "waypoints": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                10.0,
+                -6.0
+              ],
+              [
+                20.5,
+                5.0
+              ],
+              [
+                35.0,
+                6.5
+              ],
+              [
+                70.5,
+                0.0
+              ]
+            ],
+            "ds": 1.5
+          },
+          "tool": "curve-paths.cubic_spline"
+        },
+        "drive": {
+          "type": "script",
+          "inputs": {
+            "reference": {
+              "$ref": "densify.path"
+            },
+            "obstacles": [
+              [
+                20.0,
+                10.0
+              ],
+              [
+                30.0,
+                6.0
+              ],
+              [
+                30.0,
+                8.0
+              ],
+              [
+                35.0,
+                8.0
+              ],
+              [
+                57.82,
+                -6.65
+              ],
+              [
+                58.11,
+                -5.18
+              ],
+              [
+                58.4,
+                -3.71
+              ],
+              [
+                58.69,
+                -2.24
+              ],
+              [
+                58.97,
+                -0.76
+              ],
+              [
+                59.26,
+                0.71
+              ],
+              [
+                59.55,
+                2.18
+              ],
+              [
+                59.84,
+                3.65
+              ],
+              [
+                60.13,
+                5.13
+              ],
+              [
+                60.41,
+                6.6
+              ],
+              [
+                60.7,
+                8.07
+              ],
+              [
+                60.99,
+                9.54
+              ],
+              [
+                61.28,
+                11.01
+              ]
+            ],
+            "target_speed": 8.333333333333334,
+            "start_speed": 2.7777777777777777,
+            "start_d": 2.0,
+            "stop_distance": 18.0
+          },
+          "script": "scripts/drive.py"
+        },
+        "brake": {
+          "type": "tool",
+          "inputs": {
+            "reference": {
+              "$ref": "densify.path"
+            },
+            "obstacles": [
+              [
+                20.0,
+                10.0
+              ],
+              [
+                30.0,
+                6.0
+              ],
+              [
+                30.0,
+                8.0
+              ],
+              [
+                35.0,
+                8.0
+              ],
+              [
+                57.82,
+                -6.65
+              ],
+              [
+                58.11,
+                -5.18
+              ],
+              [
+                58.4,
+                -3.71
+              ],
+              [
+                58.69,
+                -2.24
+              ],
+              [
+                58.97,
+                -0.76
+              ],
+              [
+                59.26,
+                0.71
+              ],
+              [
+                59.55,
+                2.18
+              ],
+              [
+                59.84,
+                3.65
+              ],
+              [
+                60.13,
+                5.13
+              ],
+              [
+                60.41,
+                6.6
+              ],
+              [
+                60.7,
+                8.07
+              ],
+              [
+                60.99,
+                9.54
+              ],
+              [
+                61.28,
+                11.01
+              ]
+            ],
+            "longitudinal_mode": "merging_and_stopping",
+            "stop_s": {
+              "$ref": "drive.stop_s"
+            },
+            "s": {
+              "$ref": "drive.s"
+            },
+            "speed": {
+              "$ref": "drive.speed"
+            },
+            "accel": {
+              "$ref": "drive.accel"
+            },
+            "d": {
+              "$ref": "drive.d"
+            },
+            "d_d": {
+              "$ref": "drive.d_d"
+            },
+            "d_dd": {
+              "$ref": "drive.d_dd"
+            }
+          },
+          "tool": "trajectory-generation.frenet_optimal"
+        },
+        "arrived": {
+          "type": "noop"
+        },
+        "stopped": {
+          "type": "noop"
+        },
+        "no_stop": {
+          "type": "noop"
+        }
+      },
+      "edges": [
+        [
+          "arrived",
+          "END"
+        ],
+        [
+          "stopped",
+          "END"
+        ],
+        [
+          "no_stop",
+          "END"
+        ],
+        [
+          "START",
+          "densify"
+        ],
+        [
+          "densify",
+          "drive"
+        ]
+      ],
+      "conditional_edges": {
+        "drive": {
+          "router_field": "arrived",
+          "mapping": {
+            "True": "arrived",
+            "False": "brake"
+          }
+        },
+        "brake": {
+          "router_field": "found",
+          "mapping": {
+            "True": "stopped",
+            "False": "no_stop"
+          }
+        }
+      },
+      "exit": {
+        "router_field": null,
+        "success_values": [
+          "arrived",
+          "stopped",
+          "no_stop"
+        ]
+      },
+      "on_error": "error"
+    }
+  }
+}
