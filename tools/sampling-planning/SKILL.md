@@ -245,9 +245,9 @@ out = ctx.tool("sampling-planning.lqr_planner", start=[0.0, 0.0], goal=[6.0, 7.0
   vertices against the worst queued edge, never queues a rewiring edge and
   never reconnects the goal, so its first path is final (demo seed 4: a
   31 m detour for a 9 m query, whatever the budget) — with the same random
-  draws it returns upstream's path. On upstream's demo over 100 seeds:
-  80 iterations (the default, upstream's) solve 88 (upstream variant 85);
-  160 solve 99 with mean length 9.54 m (upstream variant: 90, 12.27 m);
-  320 solve all, mean 9.26 m (straight line 8.94 m). Use a few hundred
-  iterations. Edges are at most `connect_radius` long; the upstream
+  draws it returns upstream's path. The default `max_iter=300` solves
+  upstream's demo on all 200 seeds tried (mean length 9.26 m, longest
+  9.59 m, straight line 8.94 m, about 50 ms a call). Upstream's own
+  default, 80, solves 176 of the 200 (longest 30.96 m); pass
+  `max_iter=80` with `variant="upstream"` to reproduce its demo. Edges are at most `connect_radius` long; the upstream
   variant also snaps vertices to a 1 cm lattice.

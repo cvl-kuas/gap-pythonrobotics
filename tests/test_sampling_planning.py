@@ -994,3 +994,17 @@ def test_new_planners_invalid_arguments_raise(tool_registry):
         tool_registry.invoke("sampling-planning.closed_loop_rrt_star", None,
                              start=[0.0, 0.0, 0.0], goal=[5.0, 5.0, 0.0], obstacles=[],
                              bounds=[-2, -2, 8, 8], max_steer=2.0)
+
+
+def test_bit_star_default_budget_solves_the_demo(tool_registry):
+    """The default max_iter (300) solves upstream's demo on every seed with
+    a near-straight path; upstream's 80 leaves some seeds unsolved."""
+    name = "sampling-planning.batch_informed_rrt_star"
+    straight = math.hypot(4.0, 8.0)
+    solved_80 = 0
+    for seed in range(20):
+        out = tool_registry.invoke(name, None, **_bit_scene(), seed=seed)
+        assert out["found"], seed
+        assert out["length"] <= 1.1 * straight
+        solved_80 += tool_registry.invoke(name, None, **_bit_scene(), seed=seed, max_iter=80)["found"]
+    assert solved_80 < 20

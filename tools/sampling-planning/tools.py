@@ -810,7 +810,7 @@ def batch_informed_rrt_star(
     goal: list[float],
     obstacles: list[list[float]],
     bounds: list[float],
-    max_iter: int = 80,
+    max_iter: int = 300,
     batch_size: int = 200,
     connect_radius: float = 2.0,
     robot_radius: float = 0.0,
@@ -833,9 +833,10 @@ def batch_informed_rrt_star(
         obstacles: ``[[x, y, radius], ...]`` circular obstacles [m].
         bounds: ``[min_x, min_y, max_x, max_y]`` sampling area [m]; the path
             stays inside it, so start and goal must be inside too.
-        max_iter: Number of edges added to the tree (or rewired). Upstream's
-            default (80) is about what the first path costs on a 9 m query;
-            use a few hundred for a short one.
+        max_iter: Number of edges added to the tree (or rewired). The
+            default (300) solves upstream's demo for every seed tried;
+            upstream's own default is 80, about what the first path costs
+            on a 9 m query.
         batch_size: Samples per batch (``"upstream"``: batches between the
             first one and the first path have half as many).
         connect_radius: Maximum length [m] of a graph edge. Samples further
