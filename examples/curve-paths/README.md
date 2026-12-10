@@ -1,5 +1,7 @@
 # curve-paths の動作例
 
+[English](README.en.md) | 日本語
+
 経由点や姿勢から滑らかな平面曲線を作るツール 9 個の動作例です。図と動画はすべて [`make.py`](make.py) が登録済みツールを呼び出して生成したものです（`python examples/curve-paths/make.py`）。ツールの引数と注意点は [`tools/curve-paths/SKILL.md`](../../tools/curve-paths/SKILL.md) にあります。
 
 経由点を受け取るツールは `[[x, y], ...]`、姿勢を受け取るツールは `[x, y, yaw]`（m、rad）を渡します。どのツールも障害物は見ません。曲率の上限を守るのは `dubins` と `reeds_shepp` だけなので、ほかのツールでは返ってくる `curvature` を自分で確認します。以下の図では経路の横（または下）に曲率を並べています。

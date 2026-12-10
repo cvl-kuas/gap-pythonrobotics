@@ -1,5 +1,7 @@
 # vehicle-planning の動作例
 
+[English](README.en.md) | 日本語
+
 車のように最小旋回半径のあるロボット向けの計画ツール 4 個の動作例です。図と動画はすべて [`make.py`](make.py) が登録済みツールを呼び出して生成したものです（`python examples/vehicle-planning/make.py`）。ツールの引数と注意点は [`tools/vehicle-planning/SKILL.md`](../../tools/vehicle-planning/SKILL.md) にあります。
 
 姿勢 `[x, y, yaw]` はすべて**後輪軸の中心**です。車体はそこから前へ `front_length`、後ろへ `rear_length`、左右へ `width / 2` の長方形として扱われます。
