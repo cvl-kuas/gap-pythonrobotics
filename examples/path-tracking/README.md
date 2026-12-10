@@ -54,11 +54,12 @@ out = ctx.tool("path-tracking.simulate", controller="stanley", path=path, yaw=ya
 右は直線経路に対して車両を横にずらし（向きは経路と平行、10 km/h）、6 つのステップツールが返す `steer` を並べたものです。
 
 - `stanley` 以外は 1 m ほどのずれで最大舵角に張り付きます。`stanley` は `atan(gain * e / v)` なので緩やかです。
-- **`lqr_steer` と `lqr_speed_steer` は横ずれが約 5.4 m を超えると指令の符号が反転します。** 上流と同じく、フィードバック量 `-K·誤差` を ±π に丸めているためです。LQR は経路の近くでだけ使ってください。
+- `lqr_steer` と `lqr_speed_steer` の既定（`feedback="saturate"`）は、フィードバック舵角を舵角の上限で切るだけです。どれだけ離れても経路へ戻る向きの最大舵角になります。
+- **`feedback="upstream"`（黒の一点鎖線）は PythonRobotics と同じく、切る前にフィードバック舵角を ±π に丸めます。** そのため横ずれが約 5.4 m を超えると指令の符号が反転し、経路から離れる向きに舵を切ります。5 m 以内では既定と同じ値です（差は 2e-16 rad 以下）。上流の挙動を再現したいとき以外は既定のままにしてください。
 
-![LQR は離れすぎると戻れない](img/lqr_wrap.png)
+![LQR フィードバックの既定と上流](img/lqr_wrap.png)
 
-反転が起きるずれの大きさは一定ではなく、速度や向きの誤差で変わります（5.4 m は 10 km/h・向きの誤差なし・誤差が変化していない場合の値です）。上の図は同じ経路を 2 m 横と 3 m 横から、静止状態で `simulate(controller="lqr_steer")` を走らせたものです。3 m からは発進直後に経路から離れる向きへ舵を切り、約 11 m 離れたまま経路と平行に走り続けて `reached_goal: False` になります。前回の誤差（`prev_cross_track_error` / `prev_heading_error`）を渡し忘れた場合も、微分項が大きくなって同じことが起きやすくなります。
+反転が起きるずれの大きさは一定ではなく、速度や向きの誤差で変わります（5.4 m は 10 km/h・向きの誤差なし・誤差が変化していない場合の値です）。上の図は経路の 3 m 横、静止状態から `simulate(controller="lqr_steer")` を走らせたものです。既定（`lqr_feedback="saturate"`）は経路に戻って終点に着きます（`reached_goal: True`、合流後を含む横ずれの RMS は 0.70 m）。`lqr_feedback="upstream"` は発進直後に経路から離れる向きへ舵を切り、約 11 m 離れたまま経路と平行に走り続けて `reached_goal: False` になります。
 
 ## 目標姿勢への移動：move_to_pose
 
@@ -140,7 +141,9 @@ while not done:
 
 ## GaP のグラフ：ロールアウトで制御則を確かめ、だめなら別の制御則で走る
 
-`simulate` は失敗を例外ではなく `reached_goal: False` で返すので、グラフの条件分岐にそのまま使えます。次のグラフは、経由点からスプライン経路を作り（`spline`）、経路の 3 m 横からまず LQR 操舵を `simulate` で確かめ（`check_lqr`）、`reached_goal` が `False` なら pure pursuit で確かめ直し（`check_pp`）、通った方の制御則で実際の制御ループを回します（`drive_*`）。
+`simulate` は失敗を例外ではなく `reached_goal: False` で返すので、グラフの条件分岐にそのまま使えます。次のグラフは、経由点からスプライン経路を作り（`spline`、点の間隔 0.5 m）、経路の 3 m 横から、制限時間 60 秒（`max_time=60`）でまず `lqr_speed_steer` を `simulate` で確かめ（`check_lqr`）、`reached_goal` が `False` なら pure pursuit で確かめ直し（`check_pp`）、通った方の制御則で実際の制御ループを回します（`drive_*`）。
+
+`lqr_speed_steer` を先に試すのは、`simulate` の 5 種のうち終点の手前で減速するのがこれだけだからです（上の比較の速度の図）。ただし `simulate` が使う上流の速度計画は「最後の 40 点」を 1 km/h まで落とすので、点の間隔が 0.5 m のこの経路では最後の 20 m を這うことになり、60 秒では終点に着きません。これは今のツールの既定の挙動そのままで、失敗させるための引数は渡していません。
 
 ![実行したグラフ（塗られたノードが実行されたもの）](img/graph.png)
 
@@ -154,7 +157,8 @@ sg = Subgraph(name="track_sg")
 sg.add_node("spline", type="tool", tool="curve-paths.cubic_spline",
             inputs={"waypoints": WAYPOINTS, "ds": 0.5})
 sg.add_node("check_lqr", type="tool", tool="path-tracking.simulate",
-            inputs={"controller": "lqr_steer", **course, "initial_state": start, **vehicle})
+            inputs={"controller": "lqr_speed_steer", **course, "initial_state": start,
+                    "max_time": 60.0, **vehicle})
 sg.add_node("drive_pp", type="script", script="scripts/drive.py",
             inputs={"controller": "pure_pursuit", **course, "initial_state": start, **vehicle})
 sg.add_conditional_edges("check_lqr", {"True": "drive_lqr", "False": "check_pp"},
@@ -209,8 +213,8 @@ flowchart LR
 ```
 <!-- /mermaid:check_then_drive -->
 
-`gap run examples/path-tracking/graph --skills .` で実行した結果です。3 m 横からでは「1 回の呼び出しが返すもの」の節で見たとおり LQR は経路に戻れず、`check_lqr` は `reached_goal: False` を返して `check_pp` に分岐しています（上の図で塗られているノード）。
+`gap run examples/path-tracking/graph --skills .` で実行した結果です。`check_lqr` は 60 秒の時点で終点の 12.5 m 手前を 0.28 m/s で這っており、`reached_goal: False`（`reason: "max_time reached before the goal"`）を返して `check_pp` に分岐しています（上の図で塗られているノード）。`check_pp` は 46.0 秒で終点に着きます。
 
 ![グラフの実行結果](img/graph_result.png)
 
-右は速度です。`check_pp`（`simulate`）は目標速度一定のまま終点に達して終わりますが、`drive_pp`（script）は終点の手前で減速し、終点から 0.25 m、0.18 m/s まで落ちたところで終わっています（`stopped: True`）。
+左の × が `check_lqr` の 60 秒時点の位置です。右は速度で、`check_lqr`（赤）は発進直後と終点手前の 2 か所で 1 km/h に落ちています。`check_pp`（`simulate`）は目標速度一定のまま終点に達して終わりますが、`drive_pp`（script）は終点の手前で減速し、48.8 秒後、終点から 0.25 m、0.18 m/s まで落ちたところで終わっています（`stopped: True`）。

@@ -56,6 +56,10 @@ if route["found"]:
 |---|---|
 | [planning-planar-paths](skills/planning-planar-paths/) | 格子探索で経路を求め、3次スプラインで平滑化する。平滑化後に障害物へ近づきすぎる場合は元の折れ線を返す |
 
+## 動作例
+
+[`examples/`](examples/) に、全バンドルのアルゴリズムの動作例（図・GIF つきの解説）と、これらのツールから GaP のグラフを組み立てて実行する例があります。まず [`examples/README.md`](examples/README.md) を見てください。
+
 ## 上流との差分の扱い
 
 PythonRobotics の全ディレクトリ（`PathPlanning`、`PathTracking`、`Localization`、`Mapping`、`SLAM`、`ArmNavigation`、`AerialNavigation`、`Bipedal`、`InvertedPendulum`、`MissionPlanning`）を移植済みです。

@@ -81,7 +81,7 @@
         "check_lqr": {
           "type": "tool",
           "inputs": {
-            "controller": "lqr_steer",
+            "controller": "lqr_speed_steer",
             "path": {
               "$ref": "spline.path"
             },
@@ -97,6 +97,7 @@
               0.0,
               0.0
             ],
+            "max_time": 60.0,
             "target_speed": 2.7777777777777777,
             "wheelbase": 2.5,
             "max_steer": 0.7853981633974483
@@ -122,6 +123,7 @@
               0.0,
               0.0
             ],
+            "max_time": 60.0,
             "target_speed": 2.7777777777777777,
             "wheelbase": 2.5,
             "max_steer": 0.7853981633974483
@@ -131,7 +133,7 @@
         "drive_lqr": {
           "type": "script",
           "inputs": {
-            "controller": "lqr_steer",
+            "controller": "lqr_speed_steer",
             "path": {
               "$ref": "spline.path"
             },

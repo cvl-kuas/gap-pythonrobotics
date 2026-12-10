@@ -234,6 +234,7 @@ def one_step(course):
                 curvature=[0.0] * len(xs))
     offsets = np.arange(-8.0, 8.01, 0.25)
     curves = {name: [] for name in COLORS}
+    wrapped = []                         # lqr_steer with PythonRobotics' wrapped feedback
     for off in offsets:
         s = [20.0, float(off), 0.0, SPEED]
         curves["pure_pursuit"].append(
@@ -250,6 +251,10 @@ def one_step(course):
                 f"path-tracking.{name}", state=s, **line, **veh,
                 prev_cross_track_error=first["cross_track_error"],
                 prev_heading_error=first["heading_error"])["steer"])
+        wrapped.append(ex.call(
+            "path-tracking.lqr_steer", state=s, **line, **veh, feedback="upstream",
+            prev_cross_track_error=first["cross_track_error"],
+            prev_heading_error=first["heading_error"])["steer"])
     mpc_offsets = offsets[::2]
     for off in mpc_offsets:
         out = ex.call("path-tracking.mpc_speed_steer", state=[20.0, float(off), 0.0, SPEED],
@@ -262,29 +267,35 @@ def one_step(course):
         x = mpc_offsets if name == "mpc_speed_steer" else offsets
         ax.plot(x, np.degrees(values), color=COLORS[name], label=name,
                 **styles.get(name, dict(lw=1.5)))
+    ax.plot(offsets, np.degrees(wrapped), color="black", ls="-.", lw=1.2,
+            label="lqr_steer, feedback='upstream'")
     ax.set_xlabel("lateral offset from a straight path [m] (positive = left of it)")
     ax.set_ylabel("steer command [deg] (positive = left)")
     ax.set_title("steer against offset at 10 km/h, heading along the path")
     ax.legend(fontsize=7, loc="upper right", frameon=True)
     ex.savefig(fig, IMG / "one_step.png")
-    flips = [float(o) for o, a, b in zip(offsets[1:], curves["lqr_steer"],
-                                         curves["lqr_steer"][1:], strict=False)
+    flips = [float(o) for o, a, b in zip(offsets[1:], wrapped, wrapped[1:], strict=False)
              if a * b < 0 and abs(o) > 1]
-    print("lqr_steer command changes sign between offsets:", flips)
+    same = max(abs(a - b) for o, a, b in zip(offsets, curves["lqr_steer"], wrapped, strict=True)
+               if abs(o) <= 5.0)
+    print(f"lqr_steer feedback='upstream' changes sign between offsets {flips}; "
+          f"largest difference from the default within 5 m: {same:.1e} rad")
 
-    # The consequence in closed loop: the same LQR from 2 m and from 3 m.
+    # The consequence in closed loop: the same start with both feedback modes.
     fig, ax = plt.subplots(figsize=(7.4, 4.3))
     ax.plot(*ex.xy(course["path"]), "--", color="black", lw=1, label="reference")
-    for offset, color in ((2.0, ex.BLUE), (3.0, ex.RED)):
+    for mode, color in (("saturate", ex.BLUE), ("upstream", ex.RED)):
         out = ex.call("path-tracking.simulate", controller="lqr_steer", path=course["path"],
-                      yaw=course["yaw"], curvature=course["curvature"],
-                      initial_state=[0.0, offset, 0.0, 0.0], target_speed=SPEED, **VEHICLE)
+                      yaw=course["yaw"], curvature=course["curvature"], lqr_feedback=mode,
+                      initial_state=[0.0, 3.0, 0.0, 0.0], target_speed=SPEED, **VEHICLE)
         ax.plot(*ex.xy(out["trajectory"]), color=color, lw=1.6,
-                label=f"start {offset:.0f} m off: reached_goal={out['reached_goal']}, "
+                label=f"lqr_feedback='{mode}': reached_goal={out['reached_goal']}, "
                       f"max error {out['max_cross_track_error']:.1f} m")
-        print(f"lqr_steer from {offset} m: reached={out['reached_goal']} ({out['reason']}), "
-              f"max error {out['max_cross_track_error']:.2f} m")
-    ex.equal(ax, "simulate(controller='lqr_steer') from two starts")
+        print(f"lqr_steer from 3 m, lqr_feedback={mode}: reached={out['reached_goal']} "
+              f"({out['reason']}), max error {out['max_cross_track_error']:.2f} m, "
+              f"rms {out['rms_cross_track_error']:.2f} m")
+    ax.plot(0.0, 3.0, "o", color="black", ms=5)
+    ex.equal(ax, "simulate(controller='lqr_steer') from 3 m beside the path, at rest")
     ax.set_ylim(-52, 22)
     ax.legend(fontsize=7, loc="lower left", frameon=True)
     ex.savefig(fig, IMG / "lqr_wrap.png")
@@ -556,13 +567,17 @@ def cgmres():
 # GaP graph: check a controller with a rollout, fall back, then drive
 # --------------------------------------------------------------------------
 
-GRAPH_START = [0.0, 3.0, 0.0, 0.0]      # 3 m beside the path: too far for the LQR law
+GRAPH_START = [0.0, 3.0, 0.0, 0.0]      # 3 m beside the path, at rest
+TIME_BUDGET = 60.0                      # the drive has to be over within this [s]
 
 
 def build_graph(out: Path) -> Path:
     """``spline`` turns waypoints into path/yaw/curvature. ``check_lqr`` rolls
-    the LQR steering law out with ``simulate``; when it reports
-    ``reached_goal: False`` the conditional edge tries pure pursuit instead.
+    ``lqr_speed_steer`` out with ``simulate`` under a time budget (``max_time``).
+    On this coarsely sampled path it does not make it: its upstream speed plan
+    crawls at 1 km/h over the last 40 path points, 20 m here. ``simulate``
+    then reports ``reached_goal: False`` and the conditional edge tries pure
+    pursuit instead.
     The controller that passed is then run by the ``drive`` script, which
     loops over the step tool and brakes at the goal."""
     vehicle = {"target_speed": SPEED, **VEHICLE}
@@ -572,11 +587,11 @@ def build_graph(out: Path) -> Path:
     sg.add_node("spline", type="tool", tool="curve-paths.cubic_spline",
                 inputs={"waypoints": WAYPOINTS, "ds": 0.5})
     # Node order only matters for the picture: the fallback branch on the top row.
-    controllers_ = (("lqr", "lqr_steer"), ("pp", "pure_pursuit"))
+    controllers_ = (("lqr", "lqr_speed_steer"), ("pp", "pure_pursuit"))
     for name, controller in controllers_:
         sg.add_node(f"check_{name}", type="tool", tool="path-tracking.simulate",
                     inputs={"controller": controller, **course, "initial_state": GRAPH_START,
-                            **vehicle})
+                            "max_time": TIME_BUDGET, **vehicle})
     for name, controller in controllers_:
         sg.add_node(f"drive_{name}", type="script", script="scripts/drive.py",
                     inputs={"controller": controller, **course, "initial_state": GRAPH_START,
@@ -624,31 +639,38 @@ def graph_example():
     lqr = ex.node_output(trace, "track_sg.check_lqr")
     pp = ex.node_output(trace, "track_sg.check_pp")
     drive = ex.node_output(trace, "track_sg.drive_pp")
-    print(f"check_lqr reached_goal={lqr['reached_goal']} ({lqr['reason']}); "
-          f"check_pp reached_goal={pp['reached_goal']}, final v={pp['trajectory'][-1][3]:.2f}; "
+    short = math.dist(lqr["trajectory"][-1][:2], course["path"][-1])
+    print(f"check_lqr reached_goal={lqr['reached_goal']} ({lqr['reason']}), {short:.1f} m short "
+          f"at {lqr['trajectory'][-1][3]:.2f} m/s after {lqr['time'][-1]:.1f} s; "
+          f"check_pp reached_goal={pp['reached_goal']} after {pp['time'][-1]:.1f} s, "
+          f"final v={pp['trajectory'][-1][3]:.2f}; "
           f"drive_pp stopped={drive['stopped']}, {drive['final_distance']:.2f} m from the end "
           f"at {drive['final_speed']:.2f} m/s after {drive['time'][-1]:.1f} s")
     fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.4), gridspec_kw={"width_ratios": [1.25, 1]})
     ax = axes[0]
     ax.plot(*ex.xy(course["path"]), "--", color="black", lw=1, label="spline: reference")
-    ax.plot(*ex.xy(lqr["trajectory"]), color=ex.RED, lw=1.2,
-            label=f"check_lqr: reached_goal={lqr['reached_goal']}")
     ax.plot(*ex.xy(drive["trajectory"]), color=ex.BLUE, lw=2,
             label=f"drive_pp: stopped={drive['stopped']}, "
                   f"{drive['final_distance']:.2f} m from the end")
+    ax.plot(*lqr["trajectory"][-1][:2], "X", color=ex.RED, ms=9,
+            label=f"check_lqr after {lqr['time'][-1]:.0f} s: reached_goal={lqr['reached_goal']}, "
+                  f"{short:.1f} m short")
     ax.plot(*GRAPH_START[:2], "o", color="black", ms=5)
     ex.equal(ax, "run of the graph (start 3 m beside the path)")
-    ax.set_ylim(-52, 22)
+    ax.set_ylim(-40, 10)
     ax.legend(fontsize=7, loc="lower left", frameon=True)
     ax = axes[1]
+    ax.plot(lqr["time"], [s[3] for s in lqr["trajectory"]], color=ex.RED, lw=1.4,
+            label="check_lqr (simulate, lqr_speed_steer): out of time")
     ax.plot(pp["time"], [s[3] for s in pp["trajectory"]], color=ex.GREY, lw=1.4,
             label="check_pp (simulate): constant target speed")
     ax.plot(drive["time"], [s[3] for s in drive["trajectory"]], color=ex.BLUE, lw=2,
             label="drive_pp (script): target speed ramped down")
+    ax.axvline(TIME_BUDGET, color="black", lw=0.8, ls=":")
     ax.set_xlabel("time [s]")
     ax.set_ylabel("speed [m/s]")
-    ax.set_title("speed: the script brakes at the goal")
-    ax.legend(fontsize=7, loc="lower center", frameon=True)
+    ax.set_title(f"speed (dotted: max_time = {TIME_BUDGET:.0f} s)")
+    ax.legend(fontsize=7, loc="center", frameon=True)
     ex.savefig(fig, IMG / "graph_result.png")
 
 
