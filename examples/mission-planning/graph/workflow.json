@@ -1,0 +1,116 @@
+{
+  "version": 3,
+  "meta": {
+    "name": "run_mission_tree",
+    "description": "Validate a behaviour tree given as XML, tick it to the end in a script node and route on the root status."
+  },
+  "nodes": {
+    "mission": {
+      "type": "subgraph",
+      "ref": "mission_sg"
+    },
+    "done": {
+      "type": "end",
+      "status": "success"
+    },
+    "abort": {
+      "type": "end",
+      "status": "failure"
+    }
+  },
+  "edges": [
+    [
+      "START",
+      "mission"
+    ]
+  ],
+  "conditional_edges": {
+    "mission": {
+      "router_field": "exit",
+      "mapping": {
+        "mission_done": "done",
+        "mission_failed": "abort",
+        "invalid_tree": "abort",
+        "error": "abort"
+      }
+    }
+  },
+  "subgraphs": {
+    "mission_sg": {
+      "skill": "generic",
+      "inputs": {},
+      "outputs": {},
+      "nodes": {
+        "check": {
+          "type": "tool",
+          "inputs": {
+            "tree": "<Selector name=\"Robot\">\n  <Sequence name=\"Battery low\">\n    <Condition name=\"battery &lt; 30\" key=\"battery\" op=\"&lt;\" value=\"30\"/>\n    <Echo name=\"Warn\" message=\"battery low, charging\"/>\n    <Charge name=\"Charge\"/>\n  </Sequence>\n  <Sequence name=\"Patrol\">\n    <MoveTo name=\"Move to A\" position=\"A\" duration=\"2\"/>\n    <Timeout name=\"Within 3 s\" sec=\"3\">\n      <Inspect name=\"Inspect A\" duration=\"2\"/>\n    </Timeout>\n    <WhileDoElse name=\"Survey while charged\">\n      <Condition name=\"battery &gt; 50\" key=\"battery\" op=\"&gt;\" value=\"50\"/>\n      <Survey name=\"Survey\" duration=\"1.5\"/>\n      <Echo name=\"Stop survey\" message=\"battery at 50 % or less, survey ends\"/>\n    </WhileDoElse>\n    <MoveTo name=\"Return\" position=\"base\" duration=\"2\"/>\n  </Sequence>\n</Selector>"
+          },
+          "tool": "mission-planning.behavior_tree_validate"
+        },
+        "run": {
+          "type": "script",
+          "inputs": {
+            "tree": {
+              "$ref": "check.tree"
+            },
+            "battery": 62.0
+          },
+          "script": "scripts/run_tree.py"
+        },
+        "mission_done": {
+          "type": "noop"
+        },
+        "mission_failed": {
+          "type": "noop"
+        },
+        "invalid_tree": {
+          "type": "noop"
+        }
+      },
+      "edges": [
+        [
+          "START",
+          "check"
+        ],
+        [
+          "mission_done",
+          "END"
+        ],
+        [
+          "mission_failed",
+          "END"
+        ],
+        [
+          "invalid_tree",
+          "END"
+        ]
+      ],
+      "conditional_edges": {
+        "check": {
+          "router_field": "valid",
+          "mapping": {
+            "True": "run",
+            "False": "invalid_tree"
+          }
+        },
+        "run": {
+          "router_field": "status",
+          "mapping": {
+            "success": "mission_done",
+            "failure": "mission_failed"
+          }
+        }
+      },
+      "exit": {
+        "router_field": null,
+        "success_values": [
+          "mission_done",
+          "mission_failed",
+          "invalid_tree"
+        ]
+      },
+      "on_error": "error"
+    }
+  }
+}

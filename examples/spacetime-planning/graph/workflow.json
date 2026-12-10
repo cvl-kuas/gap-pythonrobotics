@@ -1,0 +1,339 @@
+{
+  "version": 3,
+  "meta": {
+    "name": "fleet_with_reordering",
+    "description": "Prioritised multi-robot planning among moving obstacles; when the given priority order fails, plan longest-first."
+  },
+  "nodes": {
+    "fleet": {
+      "type": "subgraph",
+      "ref": "fleet_sg"
+    },
+    "done": {
+      "type": "end",
+      "status": "success"
+    },
+    "abort": {
+      "type": "end",
+      "status": "failure"
+    }
+  },
+  "edges": [
+    [
+      "START",
+      "fleet"
+    ]
+  ],
+  "conditional_edges": {
+    "fleet": {
+      "router_field": "exit",
+      "mapping": {
+        "planned": "done",
+        "replanned": "done",
+        "blocked": "abort",
+        "error": "abort"
+      }
+    }
+  },
+  "subgraphs": {
+    "fleet_sg": {
+      "skill": "generic",
+      "inputs": {},
+      "outputs": {},
+      "nodes": {
+        "traffic": {
+          "type": "tool",
+          "inputs": {
+            "grid_size": [
+              12,
+              8
+            ],
+            "n": 6,
+            "t_max": 40,
+            "seed": 2,
+            "avoid_points": [
+              [
+                6,
+                2
+              ],
+              [
+                8,
+                4
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                8,
+                7
+              ],
+              [
+                2,
+                6
+              ],
+              [
+                8,
+                6
+              ],
+              [
+                7,
+                4
+              ],
+              [
+                9,
+                4
+              ],
+              [
+                7,
+                5
+              ],
+              [
+                9,
+                5
+              ],
+              [
+                7,
+                6
+              ],
+              [
+                9,
+                6
+              ],
+              [
+                7,
+                7
+              ],
+              [
+                9,
+                7
+              ],
+              [
+                8,
+                5
+              ]
+            ]
+          },
+          "tool": "spacetime-planning.random_dynamic_obstacles"
+        },
+        "given": {
+          "type": "tool",
+          "inputs": {
+            "grid_size": [
+              12,
+              8
+            ],
+            "robots": [
+              {
+                "start": [
+                  6,
+                  2
+                ],
+                "goal": [
+                  8,
+                  4
+                ]
+              },
+              {
+                "start": [
+                  0,
+                  0
+                ],
+                "goal": [
+                  8,
+                  7
+                ]
+              },
+              {
+                "start": [
+                  2,
+                  6
+                ],
+                "goal": [
+                  8,
+                  6
+                ]
+              }
+            ],
+            "static_obstacles": [
+              [
+                7,
+                4
+              ],
+              [
+                9,
+                4
+              ],
+              [
+                7,
+                5
+              ],
+              [
+                9,
+                5
+              ],
+              [
+                7,
+                6
+              ],
+              [
+                9,
+                6
+              ],
+              [
+                7,
+                7
+              ],
+              [
+                9,
+                7
+              ]
+            ],
+            "dynamic_obstacles": {
+              "$ref": "traffic.trajectories"
+            },
+            "max_time": 40
+          },
+          "tool": "spacetime-planning.priority_based"
+        },
+        "longest_first": {
+          "type": "tool",
+          "inputs": {
+            "grid_size": [
+              12,
+              8
+            ],
+            "robots": [
+              {
+                "start": [
+                  6,
+                  2
+                ],
+                "goal": [
+                  8,
+                  4
+                ]
+              },
+              {
+                "start": [
+                  0,
+                  0
+                ],
+                "goal": [
+                  8,
+                  7
+                ]
+              },
+              {
+                "start": [
+                  2,
+                  6
+                ],
+                "goal": [
+                  8,
+                  6
+                ]
+              }
+            ],
+            "static_obstacles": [
+              [
+                7,
+                4
+              ],
+              [
+                9,
+                4
+              ],
+              [
+                7,
+                5
+              ],
+              [
+                9,
+                5
+              ],
+              [
+                7,
+                6
+              ],
+              [
+                9,
+                6
+              ],
+              [
+                7,
+                7
+              ],
+              [
+                9,
+                7
+              ]
+            ],
+            "dynamic_obstacles": {
+              "$ref": "traffic.trajectories"
+            },
+            "max_time": 40,
+            "priority": "longest_first"
+          },
+          "tool": "spacetime-planning.priority_based"
+        },
+        "planned": {
+          "type": "noop"
+        },
+        "replanned": {
+          "type": "noop"
+        },
+        "blocked": {
+          "type": "noop"
+        }
+      },
+      "edges": [
+        [
+          "START",
+          "traffic"
+        ],
+        [
+          "traffic",
+          "given"
+        ],
+        [
+          "planned",
+          "END"
+        ],
+        [
+          "replanned",
+          "END"
+        ],
+        [
+          "blocked",
+          "END"
+        ]
+      ],
+      "conditional_edges": {
+        "given": {
+          "router_field": "found",
+          "mapping": {
+            "True": "planned",
+            "False": "longest_first"
+          }
+        },
+        "longest_first": {
+          "router_field": "found",
+          "mapping": {
+            "True": "replanned",
+            "False": "blocked"
+          }
+        }
+      },
+      "exit": {
+        "router_field": null,
+        "success_values": [
+          "planned",
+          "replanned",
+          "blocked"
+        ]
+      },
+      "on_error": "error"
+    }
+  }
+}
