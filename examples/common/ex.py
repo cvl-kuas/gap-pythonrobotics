@@ -334,7 +334,7 @@ def draw_graph(workflow_json: Path, png: Path, ran: list[str] | None = None,
                       [d for s, d, _ in top_edges if s == "START"])
 
     # Size and inner layout of every top-level item.
-    cw, rh = 3.0, 1.0                        # cell width / row height
+    cw, rh = 3.4, 1.0                        # cell width / row height
     inner: dict[str, dict] = {}
     for name in top_nodes:
         node = wf["nodes"][name]
@@ -378,7 +378,7 @@ def draw_graph(workflow_json: Path, png: Path, ran: list[str] | None = None,
                                   y0 - (info["row"][n] + 0.5) * rh)
     pos["START"] = (-1.4, -rh / 2)
 
-    fig, ax = plt.subplots(figsize=(min(17, 0.58 * (x + 2.5)), max(2.2, 0.75 * -min(col_y.values()))))
+    fig, ax = plt.subplots(figsize=(min(18, 0.56 * (x + 2.5)), max(2.2, 0.75 * -min(col_y.values()))))
     ax.axis("off")
     ax.grid(False)
 
@@ -393,12 +393,17 @@ def draw_graph(workflow_json: Path, png: Path, ran: list[str] | None = None,
                           "ec": GREEN if "success" in sub or kind == "noop" else
                           (RED if "failure" in sub else "black"), "lw": 1.2})
             return
-        ax.add_patch(FancyBboxPatch((cx - 0.95, cy - 0.34), 1.9, 0.68,
+        ax.add_patch(FancyBboxPatch((cx - 1.25, cy - 0.34), 2.5, 0.68,
                                     boxstyle="round,pad=0.02,rounding_size=0.08",
                                     fc=fill, ec="black", lw=1.0))
+        if len(sub) > 22 and "." in sub and not sub.endswith(".py"):           # long name: bundle and tool on two lines
+            head, _, tail = sub.partition(".")
+            ax.text(cx, cy + 0.19, label, ha="center", va="center", fontsize=8, weight="bold")
+            ax.text(cx, cy - 0.13, f"{head}.\n{tail}", ha="center", va="center", style="italic",
+                    fontsize=5.6, linespacing=0.95)
+            return
         ax.text(cx, cy + 0.12, label, ha="center", va="center", fontsize=8, weight="bold")
-        ax.text(cx, cy - 0.14, sub, ha="center", va="center", style="italic",
-                fontsize=min(6.5, 6.5 * 27 / max(len(sub), 1)))   # shrink long tool names to fit
+        ax.text(cx, cy - 0.14, sub, ha="center", va="center", fontsize=6.5, style="italic")
 
     def arrow(a, b, label="", dotted=False, rad=0.0):
         (x0, y0), (x1, y1) = a, b
@@ -420,8 +425,8 @@ def draw_graph(workflow_json: Path, png: Path, ran: list[str] | None = None,
         """Leave the right side of ``a`` and enter the left side of ``b``
         (or loop back over the top when ``b`` is not to the right)."""
         (x0, y0), (x1, y1) = pos[a], pos[b]
-        ha = 0.95 if a in rect else 0.45
-        hb = 0.95 if b in rect else 0.45
+        ha = 1.25 if a in rect else 0.45
+        hb = 1.25 if b in rect else 0.45
         if x1 > x0 + 0.1:
             return (x0 + ha, y0), (x1 - hb, y1), 0.0
         if abs(x1 - x0) <= 0.1:
