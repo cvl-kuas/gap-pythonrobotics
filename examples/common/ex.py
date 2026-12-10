@@ -146,6 +146,12 @@ def visited(trace: Path) -> list[str]:
     return [n["name"] for n in sorted(ran, key=lambda n: n["started_at"])]
 
 
+def errored(trace: Path) -> list[str]:
+    """Names of the nodes that raised."""
+    nodes = json.loads((Path(trace) / "dag_trace.json").read_text())["nodes"]
+    return [n["name"] for n in nodes if n["status"] == "error"]
+
+
 def _refs(value: Any) -> list[str]:
     """Every ``{"$ref": "..."}`` path inside a node's inputs."""
     if isinstance(value, dict):
@@ -307,14 +313,16 @@ def _scope_edges(body: dict) -> list[tuple[str, str, str]]:
     return out
 
 
-def draw_graph(workflow_json: Path, png: Path, ran: list[str] | None = None) -> None:
+def draw_graph(workflow_json: Path, png: Path, ran: list[str] | None = None,
+               failed: list[str] | None = None) -> None:
     """Draw a v3 workflow as a picture.
 
     Boxes with a grey frame are subgraphs; inside them, rectangles are tool
     or script nodes and circles are exit markers. Solid arrows are control
     flow (labelled with the routing value), dotted arrows are dataflow
     (``$ref``). Nodes listed in ``ran`` (see ``visited``) are filled, so the
-    picture shows which branch a run took.
+    picture shows which branch a run took; nodes listed in ``failed`` (see
+    ``errored``) are filled red.
     """
     from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
 
@@ -378,7 +386,7 @@ def draw_graph(workflow_json: Path, png: Path, ran: list[str] | None = None) -> 
 
     def node_box(key, label, sub, kind):
         cx, cy = pos[key]
-        fill = "#CFE5F3" if key in ran_keys else "white"
+        fill = "#F6C9B8" if key in bad_keys else ("#CFE5F3" if key in ran_keys else "white")
         if kind in ("noop", "end", "start"):
             ax.text(cx, cy, label, ha="center", va="center", fontsize=8,
                     bbox={"boxstyle": "round,pad=0.35,rounding_size=0.9", "fc": fill,
@@ -420,7 +428,7 @@ def draw_graph(workflow_json: Path, png: Path, ran: list[str] | None = None) -> 
         return (x0, y0 + 0.36), (x1, y1 + 0.36), 0.35
 
     # Which drawn keys ran.
-    ran_keys, rect = set(), set()
+    ran_keys, rect, bad_keys = set(), set(), set()
     for name in top_nodes:
         info = inner[name]
         if "sg" in info:
@@ -429,6 +437,8 @@ def draw_graph(workflow_json: Path, png: Path, ran: list[str] | None = None) -> 
                     rect.add(f"{name}/{n}")
                 if f"{info['ref']}.{n}" in ran_set:
                     ran_keys.add(f"{name}/{n}")
+                if f"{info['ref']}.{n}" in set(failed or []):
+                    bad_keys.add(f"{name}/{n}")
 
     for name, ref, bx, by, bw, bh in boxes:
         ax.add_patch(FancyBboxPatch((bx - 0.05, by - bh - 0.05), bw + 0.1, bh + 0.45,
@@ -489,11 +499,14 @@ def draw_graph(workflow_json: Path, png: Path, ran: list[str] | None = None) -> 
             p0, p1, rad = edge_pts(f"{name}/{src}", f"{name}/{dst}")
             arrow(p0, p1, label, rad=rad)
         for n, nd in info["sg"]["nodes"].items():
+            fields: dict[str, list[str]] = {}          # one arrow per producer node
             for ref in _refs(nd.get("inputs", {})):
                 head, _, fld = ref.partition(".")
-                if head in info["sg"]["nodes"]:
-                    (x0, y0), (x1, y1) = pos[f"{name}/{head}"], pos[f"{name}/{n}"]
-                    arrow((x0, y0 - 0.36), (x1, y1 - 0.36), fld, dotted=True, rad=0.3)
+                if head in info["sg"]["nodes"] and fld not in fields.setdefault(head, []):
+                    fields[head].append(fld)
+            for head, flds in fields.items():
+                (x0, y0), (x1, y1) = pos[f"{name}/{head}"], pos[f"{name}/{n}"]
+                arrow((x0, y0 - 0.36), (x1, y1 - 0.36), ", ".join(flds), dotted=True, rad=0.3)
     # Cross-subgraph dataflow: an input binds to the same-named output upstream.
     for name in top_nodes:
         info = inner[name]

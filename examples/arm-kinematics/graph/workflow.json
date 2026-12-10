@@ -1,0 +1,259 @@
+{
+  "version": 3,
+  "meta": {
+    "name": "reach_with_elbow_fallback",
+    "description": "2-link IK, joint-space plan to the solution, falling back to the other elbow branch when the goal pose collides."
+  },
+  "nodes": {
+    "reach": {
+      "type": "subgraph",
+      "ref": "reach_sg"
+    },
+    "done": {
+      "type": "end",
+      "status": "success"
+    },
+    "abort": {
+      "type": "end",
+      "status": "failure"
+    }
+  },
+  "edges": [
+    [
+      "START",
+      "reach"
+    ]
+  ],
+  "conditional_edges": {
+    "reach": {
+      "router_field": "exit",
+      "mapping": {
+        "reached_neg": "done",
+        "reached_pos": "done",
+        "unreachable": "abort",
+        "blocked": "abort",
+        "error": "abort"
+      }
+    }
+  },
+  "subgraphs": {
+    "reach_sg": {
+      "skill": "generic",
+      "inputs": {},
+      "outputs": {},
+      "nodes": {
+        "ik_neg": {
+          "type": "tool",
+          "inputs": {
+            "target": [
+              1.0,
+              1.0
+            ],
+            "elbow": "negative",
+            "link_lengths": [
+              1.0,
+              1.0
+            ]
+          },
+          "tool": "arm-kinematics.two_link_ik"
+        },
+        "plan_neg": {
+          "type": "tool",
+          "inputs": {
+            "start": [
+              -2.5,
+              0.0
+            ],
+            "goal": {
+              "$ref": "ik_neg.joint_angles"
+            },
+            "obstacles": [
+              [
+                1.75,
+                0.75,
+                0.6
+              ],
+              [
+                0.55,
+                1.5,
+                0.5
+              ],
+              [
+                0.0,
+                -1.0,
+                0.25
+              ]
+            ],
+            "link_lengths": [
+              1.0,
+              1.0
+            ]
+          },
+          "tool": "arm-kinematics.joint_space_plan"
+        },
+        "sweep_neg": {
+          "type": "script",
+          "inputs": {
+            "path": {
+              "$ref": "plan_neg.path"
+            },
+            "target": [
+              1.0,
+              1.0
+            ],
+            "link_lengths": [
+              1.0,
+              1.0
+            ]
+          },
+          "script": "scripts/sweep.py"
+        },
+        "reached_neg": {
+          "type": "noop"
+        },
+        "blocked": {
+          "type": "noop"
+        },
+        "unreachable": {
+          "type": "noop"
+        },
+        "ik_pos": {
+          "type": "tool",
+          "inputs": {
+            "target": [
+              1.0,
+              1.0
+            ],
+            "elbow": "positive",
+            "link_lengths": [
+              1.0,
+              1.0
+            ]
+          },
+          "tool": "arm-kinematics.two_link_ik"
+        },
+        "plan_pos": {
+          "type": "tool",
+          "inputs": {
+            "start": [
+              -2.5,
+              0.0
+            ],
+            "goal": {
+              "$ref": "ik_pos.joint_angles"
+            },
+            "obstacles": [
+              [
+                1.75,
+                0.75,
+                0.6
+              ],
+              [
+                0.55,
+                1.5,
+                0.5
+              ],
+              [
+                0.0,
+                -1.0,
+                0.25
+              ]
+            ],
+            "link_lengths": [
+              1.0,
+              1.0
+            ]
+          },
+          "tool": "arm-kinematics.joint_space_plan"
+        },
+        "sweep_pos": {
+          "type": "script",
+          "inputs": {
+            "path": {
+              "$ref": "plan_pos.path"
+            },
+            "target": [
+              1.0,
+              1.0
+            ],
+            "link_lengths": [
+              1.0,
+              1.0
+            ]
+          },
+          "script": "scripts/sweep.py"
+        },
+        "reached_pos": {
+          "type": "noop"
+        }
+      },
+      "edges": [
+        [
+          "START",
+          "ik_neg"
+        ],
+        [
+          "ik_pos",
+          "plan_pos"
+        ],
+        [
+          "sweep_neg",
+          "reached_neg"
+        ],
+        [
+          "sweep_pos",
+          "reached_pos"
+        ],
+        [
+          "reached_neg",
+          "END"
+        ],
+        [
+          "reached_pos",
+          "END"
+        ],
+        [
+          "unreachable",
+          "END"
+        ],
+        [
+          "blocked",
+          "END"
+        ]
+      ],
+      "conditional_edges": {
+        "ik_neg": {
+          "router_field": "reachable",
+          "mapping": {
+            "True": "plan_neg",
+            "False": "unreachable"
+          }
+        },
+        "plan_neg": {
+          "router_field": "found",
+          "mapping": {
+            "True": "sweep_neg",
+            "False": "ik_pos"
+          }
+        },
+        "plan_pos": {
+          "router_field": "found",
+          "mapping": {
+            "True": "sweep_pos",
+            "False": "blocked"
+          }
+        }
+      },
+      "exit": {
+        "router_field": null,
+        "success_values": [
+          "reached_neg",
+          "blocked",
+          "unreachable",
+          "reached_pos"
+        ]
+      },
+      "on_error": "error"
+    }
+  }
+}

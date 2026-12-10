@@ -1,0 +1,131 @@
+{
+  "version": 3,
+  "meta": {
+    "name": "size_the_actuator",
+    "description": "Closed-loop MPC simulation of the cart-pole with a small force limit, retried with a larger one when it is not stabilised."
+  },
+  "nodes": {
+    "balance": {
+      "type": "subgraph",
+      "ref": "balance_sg"
+    },
+    "done": {
+      "type": "end",
+      "status": "success"
+    },
+    "abort": {
+      "type": "end",
+      "status": "failure"
+    }
+  },
+  "edges": [
+    [
+      "START",
+      "balance"
+    ]
+  ],
+  "conditional_edges": {
+    "balance": {
+      "router_field": "exit",
+      "mapping": {
+        "balanced_small": "done",
+        "balanced_large": "done",
+        "too_weak": "abort",
+        "error": "abort"
+      }
+    }
+  },
+  "subgraphs": {
+    "balance_sg": {
+      "skill": "generic",
+      "inputs": {},
+      "outputs": {},
+      "nodes": {
+        "small": {
+          "type": "tool",
+          "inputs": {
+            "controller": "mpc",
+            "initial_state": [
+              0.0,
+              0.0,
+              0.3,
+              0.0
+            ],
+            "sim_time": 5.0,
+            "max_angle": 0.6,
+            "max_force": 4.0
+          },
+          "tool": "dynamics-control.inverted_pendulum_simulate"
+        },
+        "balanced_small": {
+          "type": "noop"
+        },
+        "large": {
+          "type": "tool",
+          "inputs": {
+            "controller": "mpc",
+            "initial_state": [
+              0.0,
+              0.0,
+              0.3,
+              0.0
+            ],
+            "sim_time": 5.0,
+            "max_angle": 0.6,
+            "max_force": 10.0
+          },
+          "tool": "dynamics-control.inverted_pendulum_simulate"
+        },
+        "balanced_large": {
+          "type": "noop"
+        },
+        "too_weak": {
+          "type": "noop"
+        }
+      },
+      "edges": [
+        [
+          "START",
+          "small"
+        ],
+        [
+          "balanced_small",
+          "END"
+        ],
+        [
+          "balanced_large",
+          "END"
+        ],
+        [
+          "too_weak",
+          "END"
+        ]
+      ],
+      "conditional_edges": {
+        "small": {
+          "router_field": "stabilised",
+          "mapping": {
+            "True": "balanced_small",
+            "False": "large"
+          }
+        },
+        "large": {
+          "router_field": "stabilised",
+          "mapping": {
+            "True": "balanced_large",
+            "False": "too_weak"
+          }
+        }
+      },
+      "exit": {
+        "router_field": null,
+        "success_values": [
+          "balanced_small",
+          "balanced_large",
+          "too_weak"
+        ]
+      },
+      "on_error": "error"
+    }
+  }
+}
