@@ -9,10 +9,11 @@ Ported from PythonRobotics
 Copyright (c) 2016 - now Atsushi Sakai and other contributors (MIT).
 
 The maths, the check order and the tie-break (the *last* candidate of minimal
-cost wins) are upstream's. With ``sampling="upstream"`` and
-``collision_check="upstream"`` the sampling grids (half-open ``numpy.arange``
-ranges, float quirks included) and the collision test are upstream's too, so
-one planning cycle reproduces upstream number for number. Deliberate
+cost wins) are upstream's. With ``sampling="upstream"``,
+``collision_check="upstream"`` and ``standstill="upstream"`` the sampling
+grids (half-open ``numpy.arange`` ranges, float quirks included), the
+collision test and the regularised division by the speed are upstream's too,
+so one planning cycle reproduces upstream number for number. Deliberate
 deviations:
 
 - **Closed sampling ranges by default** (``sampling="closed"``). Upstream's
@@ -41,6 +42,37 @@ deviations:
   obstacle point. Upstream (``collision_check="upstream"``) tests the
   samples only, so an obstacle between two samples (they are
   ``speed * dt`` apart) is missed when ``robot_radius`` is small.
+- **Standstill samples are taken to the limit by default**
+  (``standstill="limit"``, high-speed lateral mode). There ``d`` is a
+  polynomial of time and the arc-length derivatives are
+  ``d' = d_dot / s_dot`` and
+  ``d'' = (d_ddot s_dot - d_dot s_ddot) / s_dot^3``. Upstream
+  (``standstill="upstream"``) evaluates them with ``1 / (s_dot + 1e-6) +
+  1e-6``, which at ``s_dot = 0`` returns ``d' = 0`` (the heading snaps to
+  the reference's) and ``d''`` = rounding noise times ``1e12`` (or
+  ``d' * s_ddot * 1e12`` when setting off from rest with a heading offset,
+  which rejects every candidate), and lets a candidate that slides sideways
+  with ``s_dot = 0`` pass as feasible. The default divides without the
+  ``1e-6`` while the sample moves (``|s_dot| > STANDSTILL_SPEED``; upstream's
+  regulariser biases the result at low speed, ``d''`` by 0.15 % at 0.09 m/s
+  on the way into a stop) and otherwise:
+
+  - ``d'`` is still ``d_dot / s_dot`` down to ``1e-9`` m/s and below that
+    its limit, i.e. the ratio of the lowest time derivatives that do not
+    vanish there (L'Hopital): the direction the motion comes to rest in or
+    sets off in, so the heading is continuous. Lateral motion of lower
+    order than the longitudinal one is motion square to the reference: the
+    Frenet state is singular and the candidate is rejected with the
+    curvature violations.
+  - ``d''`` has no finite limit in general: two independent polynomials of
+    time give a path whose curvature grows like ``1 / (t_stop - t)^2`` into
+    a stop (or ``1 / t`` when setting off with an acceleration) although
+    the yaw rate stays finite. The moving samples report those true,
+    growing values. The standstill sample carries the ``d''`` of the
+    nearest moving sample of its candidate (the previous one if there is
+    one) and is converted and checked like every other sample.
+  - a candidate that never moves keeps the ``d'``/``d''`` of the state it
+    was given (its heading is not defined by any motion).
 - Module-level configuration became arguments; one call is one planning
   cycle and nothing is kept between calls.
 - All candidates of one horizon are evaluated as one numpy batch.
@@ -64,6 +96,12 @@ LATERAL_MODES = ("high_speed", "low_speed")
 LONGITUDINAL_MODES = ("velocity_keeping", "merging_and_stopping")
 SAMPLINGS = ("closed", "upstream")
 COLLISION_CHECKS = ("segment", "upstream")
+STANDSTILLS = ("limit", "upstream")
+
+#: Below this ``|ds/dt|`` [m/s] a sample counts as standing still (``standstill="limit"``).
+STANDSTILL_SPEED = 1e-3
+#: Below this ``|ds/dt|`` [m/s] ``d_dot / s_dot`` is rounding noise and the limit replaces it.
+_QUOTIENT_FLOOR = 1e-9
 
 #: Relative slack when deciding whether a span is a whole number of steps.
 _GRID_TOL = 1e-9
@@ -179,6 +217,62 @@ def frenet_to_cartesian(rx, ry, rtheta, rkappa, rdkappa, s_d, s_dd, d, d_d, d_dd
     return x, y, theta, kappa, v, a
 
 
+def arc_length_derivatives(lon, lat, tt, horizon, state_d_d, state_d_dd):
+    """``d'(s)``, ``d''(s)`` of lateral time polynomials, with the standstill limit.
+
+    ``lon (n_lon, K)`` and ``lat (n_d, 6)`` are polynomial coefficients in
+    time, ``tt (1, n_t)`` the sample times. Returns two ``(n_lon, n_d, n_t)``
+    arrays. Where ``|s_dot| > STANDSTILL_SPEED`` they are
+    ``d_dot / s_dot`` and ``(d_ddot s_dot - d_dot s_ddot) / s_dot^3``;
+    elsewhere see the module docstring. A sample moving square to the
+    reference gets NaN.
+    """
+    s_d, s_dd = poly_eval(lon, tt, 1), poly_eval(lon, tt, 2)
+    dd_t, ddd_t = poly_eval(lat, tt, 1), poly_eval(lat, tt, 2)
+    n_lon, n_d, n_t = len(lon), len(lat), tt.shape[-1]
+    moving = np.abs(s_d) > STANDSTILL_SPEED
+    safe = np.where(moving, s_d, 1.0)[:, None, :]
+    d_d = dd_t[None] / safe
+    d_dd = (ddd_t[None] * safe - dd_t[None] * s_dd[:, None, :]) / safe ** 3
+    if moving.all():
+        return d_d, d_dd
+
+    # Lowest time derivative that matters at each sample. Order k is weighed
+    # as the speed it builds up over the horizon, s^(k) * horizon^(k - 1).
+    orders = range(1, 6)
+    lon_k = np.stack([poly_eval(lon, tt, k) * horizon ** (k - 1) for k in orders])
+    lat_k = np.stack([poly_eval(lat, tt, k) * horizon ** (k - 1) for k in orders])
+    sig_s = np.abs(lon_k) > STANDSTILL_SPEED
+    sig_d = np.abs(lat_k) > STANDSTILL_SPEED
+    first_s = np.where(sig_s.any(axis=0), sig_s.argmax(axis=0), len(orders))  # (n_lon, n_t)
+    first_d = np.where(sig_d.any(axis=0), sig_d.argmax(axis=0), len(orders))  # (n_d, n_t)
+    k = np.minimum(first_s, len(orders) - 1)
+    lon_lead = np.take_along_axis(lon_k, k[None], axis=0)[0]
+    lat_lead = lat_k[k[:, None, :], np.arange(n_d)[None, :, None], np.arange(n_t)[None, None, :]]
+    limit = lat_lead / np.where(lon_lead != 0.0, lon_lead, 1.0)[:, None, :]
+    sideways = first_d[None] < first_s[:, None, :]
+    at_rest = (first_s == len(orders))[:, None, :] & ~sideways  # no derivative of s or d matters
+
+    # nearest moving sample of the same longitudinal candidate: previous, else next
+    idx = np.arange(n_t)
+    prev = np.maximum.accumulate(np.where(moving, idx, -1), axis=1)
+    nxt = np.minimum.accumulate(np.where(moving, idx, n_t)[:, ::-1], axis=1)[:, ::-1]
+    src = np.where(prev >= 0, prev, nxt)
+    has_src = (src < n_t)[:, None, :]
+    src = np.broadcast_to(np.minimum(src, n_t - 1)[:, None, :], (n_lon, n_d, n_t))
+    held_d = np.where(has_src, np.take_along_axis(d_d, src, axis=2), state_d_d)
+    held_dd = np.where(has_src, np.take_along_axis(d_dd, src, axis=2), state_d_dd)
+
+    # d' itself divides safely far below the threshold; the limit is for the zero
+    creeping = (np.abs(s_d) > _QUOTIENT_FLOOR)[:, None, :]
+    quotient = dd_t[None] / np.where(creeping, s_d[:, None, :], 1.0)
+    still = ~moving[:, None, :]
+    d_d = np.where(still, np.where(sideways, np.nan, np.where(
+        creeping, quotient, np.where(at_rest, held_d, limit))), d_d)
+    d_dd = np.where(still, np.where(sideways, np.nan, held_dd), d_dd)
+    return d_d, d_dd
+
+
 def _horizon(Ti, csp, state, obstacles, p):
     """All candidates of prediction horizon ``Ti`` → dict of ``(C, N)`` arrays."""
     s0, c_speed, c_accel, c_d, c_d_d, c_d_dd = state
@@ -224,10 +318,13 @@ def _horizon(Ti, csp, state, obstacles, p):
         lat = quintic_coeffs(c_d, c_d_d * s_d[0, 0], c_d_dd * s_d[0, 0] ** 2 + c_d_d * s_dd[0, 0],
                              offsets, 0.0, 0.0, Ti)
         d_t, dd_t, ddd_t, dddd_t = (poly_eval(lat, tt, k) for k in range(4))  # (n_d, n_t)
-        s_d_inv = 1.0 / (s_d + 1e-6) + 1e-6
         d = np.broadcast_to(d_t[None], (n_lon, n_d, n_t))
-        d_d = dd_t[None] * s_d_inv[:, None, :]
-        d_dd = (ddd_t[None] - d_d * s_dd[:, None, :]) * (s_d_inv * s_d_inv)[:, None, :]
+        if p["standstill"] == "upstream":
+            s_d_inv = 1.0 / (s_d + 1e-6) + 1e-6
+            d_d = dd_t[None] * s_d_inv[:, None, :]
+            d_dd = (ddd_t[None] - d_d * s_dd[:, None, :]) * (s_d_inv * s_d_inv)[:, None, :]
+        else:
+            d_d, d_dd = arc_length_derivatives(lon, lat, tt, Ti, c_d_d, c_d_dd)
         d_ddd = np.broadcast_to(dddd_t[None], (n_lon, n_d, n_t))
         keep = np.ones(n_lon, dtype=bool)
     else:
@@ -309,6 +406,8 @@ def plan(waypoints, state, obstacles, params) -> dict:
         raise ValueError(f"sampling must be one of {SAMPLINGS}")
     if p["collision_check"] not in COLLISION_CHECKS:
         raise ValueError(f"collision_check must be one of {COLLISION_CHECKS}")
+    if p["standstill"] not in STANDSTILLS:
+        raise ValueError(f"standstill must be one of {STANDSTILLS}")
     closed = p["sampling"] == "closed"
     for name in ("dt", "d_road_w", "d_t_s", "d_s", "max_speed", "max_accel", "max_curvature",
                  "min_t"):

@@ -102,8 +102,8 @@ UPSTREAM_MODE_STOP = {("low_speed", "velocity_keeping"): 17,
 
 
 #: Arguments that make frenet_optimal reproduce upstream number for number.
-UP = dict(sampling="upstream", collision_check="upstream")
-FRENET_VARIANTS = [{}, UP]  # the defaults, and upstream's sampling and collision test
+UP = dict(sampling="upstream", collision_check="upstream", standstill="upstream")
+FRENET_VARIANTS = [{}, UP]  # the defaults, and upstream's sampling, collision test and 1e-6
 
 
 def _next_state(out):
@@ -393,6 +393,276 @@ def test_frenet_collision_check_covers_the_path_between_samples(tool_registry):
         _assert_within_limits(out, TUNNEL_OBSTACLES, robot_radius=0.3)
 
 
+# -- standstill samples (high-speed lateral mode) ----------------------------
+
+#: A gentle left-hand arc (radius 30 m) with waypoints 2 m apart, so that the
+#: spline parameter is arc length to 0.05 % and finite differences of x/y are a
+#: fair check (on the demo course |dr/ds| ranges from 0.75 to 1.24).
+ARC = dict(reference=[[30.0 * math.sin(a), 30.0 * (1.0 - math.cos(a))]
+                      for a in np.linspace(0.0, 1.2, 19)])
+STOP = dict(s=0.0, speed=5.0, accel=0.0, d=1.5, stop_s=20.0,
+            longitudinal_mode="merging_and_stopping")
+STANDSTILL_UP = dict(standstill="upstream")
+
+#: Upstream, demo course, MERGING_AND_STOPPING, first cycle (cost and counts are
+#: UPSTREAM_MODES[("high_speed", "merging_and_stopping")][0]): the best path has
+#: Ti = 4.800000000000001, for which arange(0, Ti, DT) does return Ti, so its
+#: last sample is the stopped one. Last three samples, and the reference
+#: heading and curvature at the last one.
+UPSTREAM_DEMO_STOP = dict(
+    n=25, t_end=4.800000000000001, s_d_end=1.4210854715202004e-14,
+    yaw=[0.8242372226332462, 0.8229501048313521, 0.9492013442981619],
+    d_d=[-0.12632663334384783, -0.12702526389410929, -5.329070442475435e-09],
+    d_dd=[-0.0063668493672052575, -0.021138529649685024, -7.573064367285277e-11],
+    curvature=[-0.013362732866229061, -0.028553409567680918, -0.007972802519079402],
+    ref_yaw_end=0.9492013496272327, ref_curvature_end=-0.007972802443348758,
+    # over the 112 of the 560 candidates of that cycle that end on a stopped sample
+    max_abs_d_d_end=2.131628207282432e-08, max_abs_d_dd_end=0.014210854513282033)
+#: Upstream on the straight road, STOP_S = 20, state (s 0, 5 m/s, d 1.5): counts,
+#: cost and the last two samples of the best path (Ti = 4.800000000000001 again).
+UPSTREAM_STRAIGHT_STOP = dict(
+    n_ok=368, n_accel=139, n_curvature=53, cost=13.114332775760522, n=25,
+    yaw=[-0.1738556791092103, -1.7763568394002505e-09],
+    d_d=[-0.17562876149413395, -1.7763568267802526e-09],
+    d_dd=[-0.1789661599588624, 0.0], curvature=[-0.1709938830129397, 0.0])
+#: Upstream, straight road, velocity keeping, setting off from rest (speed 0)
+#: with acceleration 1 m/s^2 at d = 0.5: with d_d = 0.1 every candidate has
+#: d_dd[0] = c[0] = 100000000000.20001 and is rejected; with d_d = 0 it plans.
+UPSTREAM_REST_SKEWED = dict(n_ok=0, n_curvature=210, curvature0=100000000000.20001, yaw0=0.0)
+UPSTREAM_REST_ALIGNED = dict(n_ok=30, n_curvature=180, cost=3.252574141509816,
+                             d_d1=-0.024641409243506347, curvature1=-0.4234078848481116)
+#: Upstream, straight road, speed 0, TARGET_SPEED 0, D_T_S 1, MAX_ROAD_WIDTH 2:
+#: 15 of the 25 "ok" candidates never move along s and slide to |d| >= 1 with
+#: |d_d| up to 937500.000000938, yaw -1.5707944304986003 and v = 0.
+UPSTREAM_SIDEWAYS = dict(n_ok=25, n_curvature=15, n_sliding_ok=15, cost=0.8)
+
+
+def _chord_headings(path):
+    step = np.diff(np.asarray(path, dtype=float), axis=0)
+    return np.unwrap(np.arctan2(step[:, 1], step[:, 0]))
+
+
+def _three_point_curvature(path):
+    """Curvature of the circle through each three consecutive points (interior points)."""
+    p = np.asarray(path, dtype=float)
+    a, b, c = p[:-2], p[1:-1], p[2:]
+    cross = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])
+    sides = (np.linalg.norm(b - a, axis=1) * np.linalg.norm(c - b, axis=1)
+             * np.linalg.norm(c - a, axis=1))
+    return 2.0 * cross / sides
+
+
+@pytest.mark.parametrize("course", [STRAIGHT, ARC], ids=["straight", "arc"])
+def test_frenet_stop_heading_and_curvature_are_continuous(tool_registry, course):
+    outs = _rollout(tool_registry, course, {k: STOP[k] for k in ("s", "speed", "accel", "d")}, 40,
+                    stop_s=20.0, longitudinal_mode="merging_and_stopping")
+    good = [o for o in outs if o["found"]]
+    assert len(good) >= 20 and "stop_s" in outs[-1]["reason"]
+    for o in good:
+        yaw, kappa, speed = np.unwrap(o["yaw"]), np.asarray(o["curvature"]), np.asarray(o["speed"])
+        assert speed[-1] == pytest.approx(0.0, abs=1e-9)  # the last sample is the stopped one
+        assert np.all(np.isfinite(yaw)) and np.all(np.isfinite(kappa))
+        chord = _chord_headings(o["path"])
+        # heading: no jump into the stop, and it is the direction the path arrives in
+        assert abs(yaw[-1] - yaw[-2]) <= 0.01
+        assert abs(yaw[-1] - chord[-1]) <= 0.01
+        # curvature: within the limit at every sample, the stopped one included, and the
+        # stopped sample adds nothing of its own to the last moving one
+        assert np.max(np.abs(kappa)) <= 1.0
+        assert abs(kappa[-1] - kappa[-2]) <= 5e-3
+        # x/y finite differences where the vehicle moves (O(dt^2) estimates)
+        moving = speed[1:-1] > 0.5
+        central = 0.5 * (chord[:-1] + chord[1:])
+        assert np.max(np.abs(central - yaw[1:-1])[moving]) <= 5e-3
+        assert np.max(np.abs(_three_point_curvature(o["path"]) - kappa[1:-1])[moving]) <= 0.01
+        # the returned Frenet state and the returned Cartesian one agree at the stop
+        assert o["d_dd"][-1] == o["d_dd"][-2]
+    # upstream's formula on the same states: the heading snaps to the reference's
+    first = tool_registry.invoke(T + "frenet_optimal", None, **course, **STOP, **STANDSTILL_UP)
+    assert first["path"] == good[0]["path"] and first["cost"] == good[0]["cost"]
+    assert abs(first["yaw"][-1] - first["yaw"][-2]) > 0.1
+    assert abs(first["yaw"][-1] - _chord_headings(first["path"])[-1]) > 0.1
+    assert first["d_d"][-1] == pytest.approx(0.0, abs=1e-6) and abs(good[0]["d_d"][-1]) > 0.1
+
+
+def test_frenet_stop_limit_is_the_ratio_of_the_jerks(tool_registry):
+    # One candidate wins whatever dt is: k_j = 0 leaves d_end = 0 at stop_s over the only
+    # horizon. s and d are quintics that end at rest, so with T = 4, s: 0 -> 10 from
+    # 5 m/s and d: 1 -> 0 from rest the third derivatives at T are
+    # 60 * 10 / T^3 - 24 * 5 / T^2 and -60 / T^3, and d'(s) -> their ratio, -0.5.
+    scene = dict(STRAIGHT, s=0.0, speed=5.0, accel=0.0, d=1.0, stop_s=10.0, min_t=4.0, max_t=4.0,
+                 k_j=0.0, max_curvature=1.0e3, longitudinal_mode="merging_and_stopping")
+    limit = (-60.0 / 4.0 ** 3) / (60.0 * 10.0 / 4.0 ** 3 - 24.0 * 5.0 / 4.0 ** 2)
+    assert limit == pytest.approx(-0.5)
+    tail = {}
+    for dt in (0.2, 0.1, 0.05, 0.025):
+        o = tool_registry.invoke(T + "frenet_optimal", None, **scene, dt=dt)
+        assert o["found"] and o["time"][-1] == pytest.approx(4.0)
+        assert (o["s"][-1], o["d"][-1]) == pytest.approx((10.0, 0.0), abs=1e-9)
+        assert o["d_d"][-1] == pytest.approx(limit, abs=1e-9)
+        assert o["yaw"][-1] == pytest.approx(math.atan(limit), abs=1e-9)
+        assert o["yaw"][-1] == pytest.approx(_chord_headings(o["path"])[-1], abs=1.2 * dt * 0.14)
+        tail[dt] = o
+        up = tool_registry.invoke(T + "frenet_optimal", None, **scene, dt=dt, **STANDSTILL_UP)
+        assert up["path"] == o["path"]
+        assert up["yaw"][-1] == pytest.approx(0.0, abs=1e-6) and up["d_d"][-1] == pytest.approx(
+            0.0, abs=1e-6)
+    # The path itself has no finite curvature at the stop: at the last sample that moves,
+    # u = T - t before it, curvature * u^2 tends to a constant (-0.13 here) while the yaw
+    # rate stays finite (-0.13 rad/s). The moving samples report that truthfully ...
+    for dt in (0.2, 0.1, 0.05):
+        o = tail[dt]
+        assert o["curvature"][-2] * dt ** 2 == pytest.approx(-0.13, abs=0.006)
+        assert (o["yaw"][-1] - o["yaw"][-2]) / dt == pytest.approx(-0.134, abs=0.002)
+        # ... and the stopped sample carries the last moving sample's d''
+        assert o["d_dd"][-1] == o["d_dd"][-2]
+        assert o["curvature"][-1] == pytest.approx(o["curvature"][-2], rel=0.05)
+    assert tail[0.1]["curvature"][-2] / tail[0.2]["curvature"][-2] == pytest.approx(4.0, rel=0.05)
+    # below 1 mm/s (here 25 ms before the stop) a sample counts as standing still
+    slow = tail[0.025]
+    assert 0.0 < slow["s_d"][-2] < 1.0e-3 and slow["d_dd"][-2] == slow["d_dd"][-3]
+    assert slow["d_d"][-2] == pytest.approx(-0.4958355, abs=1e-6)  # still d_dot / s_dot
+    assert np.all(np.diff(slow["yaw"][-6:]) < 0.0)
+
+
+def test_frenet_stop_upstream_artefact_matches_upstream(tool_registry):
+    ref = UPSTREAM_DEMO_STOP
+    up = tool_registry.invoke(T + "frenet_optimal", None, **HIGH, **HIGH_STATE,
+                              longitudinal_mode="merging_and_stopping", **UP)
+    assert len(up["time"]) == ref["n"] and up["time"][-1] == pytest.approx(ref["t_end"], abs=1e-12)
+    assert up["s_d"][-1] == pytest.approx(0.0, abs=1e-12) and abs(ref["s_d_end"]) < 1e-12
+    assert up["yaw"][-3:] == pytest.approx(ref["yaw"], abs=1e-7)
+    assert up["d_d"][-3:] == pytest.approx(ref["d_d"], abs=1e-7)
+    assert up["d_dd"][-3:-1] == pytest.approx(ref["d_dd"][:2], abs=1e-9)
+    assert up["curvature"][-3:-1] == pytest.approx(ref["curvature"][:2], abs=1e-9)
+    # the artefact: d' = 0 and the reference's heading at the stopped sample, 0.126 rad
+    # away from the heading one sample earlier
+    assert up["yaw"][-1] == pytest.approx(ref["ref_yaw_end"], abs=1e-7)
+    assert up["yaw"][-1] - up["yaw"][-2] == pytest.approx(ref["yaw"][2] - ref["yaw"][1], abs=1e-7)
+    assert ref["yaw"][2] - ref["yaw"][1] > 0.126
+    # d'' there is rounding noise times 1e12 (upstream reaches 0.014 on this cycle), so it
+    # and the curvature are only comparable to that size
+    assert abs(up["d_dd"][-1]) <= 2.0 * ref["max_abs_d_dd_end"]
+    assert up["curvature"][-1] == pytest.approx(ref["ref_curvature_end"],
+                                                abs=2.0 * ref["max_abs_d_dd_end"])
+    # the default on the same grid: same candidates and choice, continuous into the stop
+    out = tool_registry.invoke(T + "frenet_optimal", None, **HIGH, **HIGH_STATE,
+                               longitudinal_mode="merging_and_stopping", sampling="upstream",
+                               collision_check="upstream")
+    assert out["path"] == up["path"] and out["n_feasible"] == up["n_feasible"]
+    assert abs(out["yaw"][-1] - out["yaw"][-2]) < 2e-3
+    assert out["d_d"][-1] == pytest.approx(ref["d_d"][1], abs=2e-3)
+
+    ref = UPSTREAM_STRAIGHT_STOP
+    up = tool_registry.invoke(T + "frenet_optimal", None, **STRAIGHT, **STOP, **UP)
+    assert (up["n_feasible"], up["n_rejected_accel"], up["n_rejected_curvature"]) == (
+        ref["n_ok"], ref["n_accel"], ref["n_curvature"])
+    assert up["cost"] == pytest.approx(ref["cost"], rel=1e-10) and len(up["time"]) == ref["n"]
+    assert up["yaw"][-2:] == pytest.approx(ref["yaw"], abs=1e-7)
+    assert up["d_d"][-2:] == pytest.approx(ref["d_d"], abs=1e-7)
+    assert up["d_dd"][-2] == pytest.approx(ref["d_dd"][0], abs=1e-9)
+    assert up["curvature"][-2] == pytest.approx(ref["curvature"][0], abs=1e-9)
+    assert up["curvature"][-1] == pytest.approx(ref["curvature"][1], abs=0.03)  # noise * 1e12
+
+
+def test_frenet_setting_off_from_rest(tool_registry):
+    rest = dict(STRAIGHT, s=0.0, speed=0.0, accel=1.0, d=0.5)
+    # heading 0.1 off the reference: upstream's d''[0] is d' * accel * 1e12
+    up = tool_registry.invoke(T + "frenet_optimal", None, **rest, d_d=0.1, **UP)
+    ref = UPSTREAM_REST_SKEWED
+    assert not up["found"] and "rejected" in up["reason"]
+    assert (up["n_feasible"], up["n_rejected_curvature"]) == (ref["n_ok"], ref["n_curvature"])
+    for kwargs in ({}, dict(sampling="upstream", collision_check="upstream")):
+        out = tool_registry.invoke(T + "frenet_optimal", None, **rest, d_d=0.1, **kwargs)
+        assert out["found"] and out["n_feasible"] >= 36
+        assert out["n_candidates"] == (270 if not kwargs else 210)
+        assert out["speed"][0] == 0.0 and out["path"][0] == pytest.approx([0.0, 0.5])
+        # the first sample is the state that was passed in, not the reference's heading
+        assert out["d_d"][0] == pytest.approx(0.1, abs=1e-12)
+        assert out["yaw"][0] == pytest.approx(math.atan(0.1), abs=1e-12)
+        assert out["d_dd"][0] == out["d_dd"][1]
+        assert max(abs(c) for c in out["curvature"]) <= 1.0
+        chord = _chord_headings(out["path"])
+        assert abs(out["yaw"][0] - chord[0]) <= 0.05 and abs(out["yaw"][-1] - chord[-1]) <= 1e-3
+        yaw = np.asarray(out["yaw"])
+        assert np.max(np.abs(0.5 * (chord[:-1] + chord[1:]) - yaw[1:-1])[2:]) <= 5e-3
+        _assert_within_limits(out, [])
+    # aligned with the reference upstream's formula happens to work, and both modes agree
+    ref = UPSTREAM_REST_ALIGNED
+    up = tool_registry.invoke(T + "frenet_optimal", None, **rest, **UP)
+    out = tool_registry.invoke(T + "frenet_optimal", None, **rest, sampling="upstream",
+                               collision_check="upstream")
+    for o in (up, out):
+        assert (o["n_feasible"], o["n_rejected_curvature"]) == (ref["n_ok"], ref["n_curvature"])
+        assert o["cost"] == pytest.approx(ref["cost"], rel=1e-10)
+        assert o["d_d"][1] == pytest.approx(ref["d_d1"], abs=1e-9 if o is up else 1e-6)
+        assert o["curvature"][1] == pytest.approx(ref["curvature1"], abs=1e-9 if o is up else 1e-5)
+    assert up["curvature"][0] == 0.0 and out["d_dd"][0] == out["d_dd"][1]
+
+    # at rest without acceleration the time polynomial cannot carry the state's d_d (it
+    # enters multiplied by the speed): the first sample reports the direction the path
+    # actually leaves in
+    out = tool_registry.invoke(T + "frenet_optimal", None, **dict(rest, accel=0.0), d_d=0.1)
+    assert out["found"] and out["d_d"][0] != pytest.approx(0.1, abs=0.05)
+    assert out["yaw"][0] == pytest.approx(_chord_headings(out["path"])[0], abs=0.01)
+    assert abs(out["yaw"][1] - out["yaw"][0]) < 0.01
+
+
+def test_frenet_standstill_without_longitudinal_motion(tool_registry):
+    # speed 0 and target speeds -1, 0, 1 m/s: a third of the candidates never move along s
+    scene = dict(STRAIGHT, s=5.0, speed=0.0, accel=0.0, target_speed=0.0, d_t_s=1.0)
+    ref = UPSTREAM_SIDEWAYS
+    up = tool_registry.invoke(T + "frenet_optimal", None, **scene, max_road_width=2.0, **UP)
+    assert (up["n_feasible"], up["n_rejected_curvature"]) == (ref["n_ok"], ref["n_curvature"])
+    assert up["cost"] == pytest.approx(ref["cost"], rel=1e-12)
+    # sliding sideways on the spot is motion square to the reference: a singular Frenet
+    # state. Upstream's formula lets those candidates through (24 on the closed grid) ...
+    old = tool_registry.invoke(T + "frenet_optimal", None, **scene, max_road_width=2.0,
+                               **STANDSTILL_UP)
+    out = tool_registry.invoke(T + "frenet_optimal", None, **scene, max_road_width=2.0)
+    assert (old["n_candidates"], out["n_candidates"]) == (90, 90)
+    # ... the default keeps the 3 speeds x 6 horizons that stay on d = 0
+    assert old["n_feasible"] == 42 and out["n_feasible"] == 18
+    assert out["n_rejected_curvature"] == 72
+
+    # a candidate that never moves keeps the heading and curvature of the state it was given
+    state = dict(d=1.0, d_d=0.2, d_dd=0.05, max_road_width=1.0, k_d=0.0)
+    still = tool_registry.invoke(T + "frenet_optimal", None, **scene, **state)
+    assert still["found"] and max(still["speed"]) == 0.0
+    assert still["path"] == [still["path"][0]] * len(still["path"])
+    cart = tool_registry.invoke(T + "frenet_to_cartesian", None, s_condition=[5.0, 0.0, 0.0],
+                                d_condition=[1.0, 0.2, 0.05], ref_s=5.0, ref_x=5.0, ref_y=0.0,
+                                ref_yaw=0.0)
+    assert still["path"][0] == pytest.approx([cart["x"], cart["y"]], abs=1e-12)
+    assert still["yaw"] == pytest.approx([math.atan(0.2)] * len(still["yaw"]), abs=1e-12)
+    assert still["curvature"] == pytest.approx([cart["curvature"]] * len(still["yaw"]), abs=1e-12)
+    assert still["d_d"] == [0.2] * len(still["yaw"]) and still["d_dd"] == [0.05] * len(still["yaw"])
+    old = tool_registry.invoke(T + "frenet_optimal", None, **scene, **state, **STANDSTILL_UP)
+    assert old["yaw"] == [0.0] * len(old["yaw"])  # upstream's formula forgets the heading
+
+
+def test_frenet_standstill_does_not_change_which_candidates_pass(tool_registry):
+    # Same states, both formulas, along a whole stop on the demo course. The stopped
+    # sample carries no curvature of its own, so the counts agree except where upstream's
+    # d'' = noise there hides a candidate that is at |curvature| 0.94 one sample earlier.
+    state, differing = dict(HIGH_STATE), []
+    for cycle in range(40):
+        args = dict(HIGH, longitudinal_mode="merging_and_stopping", **state)
+        out = tool_registry.invoke(T + "frenet_optimal", None, **args)
+        old = tool_registry.invoke(T + "frenet_optimal", None, **args, **STANDSTILL_UP)
+        if not out["found"]:
+            break
+        assert old["found"] and old["path"] == out["path"] and old["cost"] == out["cost"]
+        assert out["n_candidates"] == old["n_candidates"]
+        if out["n_feasible"] != old["n_feasible"]:
+            differing.append((cycle, out["n_feasible"], old["n_feasible"]))
+        assert abs(out["yaw"][-1] - out["yaw"][-2]) < 0.006
+        assert abs(old["yaw"][-1] - old["yaw"][-2]) > 0.009
+        state = _next_state(out)
+    assert cycle == 27 and "stop_s" in out["reason"]
+    assert differing == [(9, 100, 101)]
+
+
 def test_frenet_bad_arguments(tool_registry):
     with pytest.raises(ValueError):
         tool_registry.invoke(T + "frenet_optimal", None, **HIGH, **HIGH_STATE, lateral_mode="fast")
@@ -401,6 +671,8 @@ def test_frenet_bad_arguments(tool_registry):
     with pytest.raises(ValueError):
         tool_registry.invoke(T + "frenet_optimal", None, **HIGH, **HIGH_STATE,
                              collision_check="samples")
+    with pytest.raises(ValueError):
+        tool_registry.invoke(T + "frenet_optimal", None, **HIGH, **HIGH_STATE, standstill="clamp")
     with pytest.raises(ValueError):
         tool_registry.invoke(T + "frenet_optimal", None, **HIGH, **HIGH_STATE, max_t=3.0)
     with pytest.raises(ValueError):
@@ -442,6 +714,48 @@ def test_converter_matches_upstream_and_round_trips(tool_registry):
         ref_curvature_rate=0.02)
     assert out["s_condition"] == pytest.approx(UPSTREAM_C2F[0], abs=1e-12)
     assert out["d_condition"] == pytest.approx(UPSTREAM_C2F[1], abs=1e-12)
+
+
+#: CartesianFrenetConverter.frenet_to_cartesian(3, 1, 2, 0.3, 0.05, 0.01, [3, 0, .5], [.7, .2, -.05]):
+#: zero speed. x, y, yaw and curvature are those of UPSTREAM_F2C; speed 0.0 and this accel.
+UPSTREAM_F2C_REST_ACCEL = 0.4927537417412475
+
+
+def test_converter_at_zero_speed(tool_registry):
+    # neither direction divides by the speed: heading and curvature are carried by d', d''
+    cart = tool_registry.invoke(T + "frenet_to_cartesian", None, s_condition=[3.0, 0.0, 0.5],
+                                d_condition=[0.7, 0.2, -0.05], **REF)
+    assert all(math.isfinite(v) for v in cart.values())
+    for key in ("x", "y", "yaw", "curvature"):
+        assert cart[key] == pytest.approx(UPSTREAM_F2C[key], abs=1e-12)
+    assert cart["speed"] == 0.0
+    assert cart["accel"] == pytest.approx(UPSTREAM_F2C_REST_ACCEL, abs=1e-12)
+    back = tool_registry.invoke(T + "cartesian_to_frenet", None, **cart, **REF)
+    assert back["s_condition"] == pytest.approx([3.0, 0.0, 0.5], abs=1e-12)
+    assert back["d_condition"] == pytest.approx([0.7, 0.2, -0.05], abs=1e-12)
+    # at rest and not accelerating: only the geometry is left, and it survives the round trip
+    cart = tool_registry.invoke(T + "frenet_to_cartesian", None, s_condition=[3.0, 0.0, 0.0],
+                                d_condition=[-0.4, -0.3, 0.1], **REF)
+    assert (cart["speed"], cart["accel"]) == (0.0, 0.0)
+    assert cart["yaw"] == pytest.approx(0.3 + math.atan2(-0.3, 1.0 + 0.05 * 0.4), abs=1e-12)
+    back = tool_registry.invoke(T + "cartesian_to_frenet", None, **cart, **REF)
+    assert back["s_condition"] == pytest.approx([3.0, 0.0, 0.0], abs=1e-12)
+    assert back["d_condition"] == pytest.approx([-0.4, -0.3, 0.1], abs=1e-12)
+    # the stopped end of a planned trajectory converts back to the Frenet state it reports
+    # (a d = 0 plan starting at s_end gives the reference point there)
+    out = tool_registry.invoke(T + "frenet_optimal", None, **ARC, **STOP)
+    end, s_end = dict(x=out["path"][-1][0], y=out["path"][-1][1]), out["s"][-1]
+    ahead = tool_registry.invoke(T + "frenet_optimal", None, **ARC, s=s_end, speed=1.0,
+                                 max_road_width=0.0, min_t=4.0, max_t=4.0)
+    ref = dict(ref_s=s_end, ref_x=ahead["path"][0][0], ref_y=ahead["path"][0][1],
+               ref_yaw=ahead["yaw"][0], ref_curvature=ahead["curvature"][0])
+    back = tool_registry.invoke(T + "cartesian_to_frenet", None, **end, yaw=out["yaw"][-1],
+                                speed=out["speed"][-1], accel=out["accel"][-1],
+                                curvature=out["curvature"][-1], **ref)
+    assert back["s_condition"] == pytest.approx([s_end, 0.0, 0.0], abs=1e-9)
+    assert back["d_condition"] == pytest.approx([out[k][-1] for k in ("d", "d_d", "d_dd")],
+                                                abs=1e-3)
+    assert abs(back["d_condition"][1]) > 0.05
 
 
 def test_converter_geometry_on_a_straight_reference(tool_registry):
@@ -548,6 +862,16 @@ def test_eta3_respects_limits_and_endpoints(tool_registry):
     xy = np.array(out["path"])
     assert np.sum(np.hypot(*np.diff(xy, axis=0).T)) == pytest.approx(s[-1], abs=1e-3)
     assert np.allclose(np.hypot(*np.diff(xy, axis=0).T), np.diff(s), atol=1e-5)
+    # heading and curvature come from the path geometry, not from a division by the speed:
+    # at the two standstill ends they are the path's own and continue the moving samples
+    yaw, kappa = np.unwrap(out["yaw"]), np.array(out["curvature"])
+    chord = np.unwrap(np.arctan2(*np.diff(xy, axis=0).T[::-1]))
+    assert np.all(np.isfinite(yaw)) and np.all(np.isfinite(kappa))
+    assert math.remainder(yaw[-1] - ETA3["poses"][-1][2], 2.0 * math.pi) == pytest.approx(
+        0.0, abs=1e-9)
+    assert abs(yaw[0] - chord[0]) < 1e-3 and abs(yaw[-1] - chord[-1]) < 1e-3
+    assert abs(kappa[1] - kappa[0]) < 1e-3 and abs(kappa[-1] - kappa[-2]) < 1e-3
+    assert out["omega"][0] == 0.0 and out["omega"][-1] == 0.0
 
 
 def test_eta3_short_path_upstream_overshoots_and_default_does_not(tool_registry):

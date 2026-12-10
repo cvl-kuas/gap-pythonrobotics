@@ -37,8 +37,8 @@ def _point(value, name: str) -> np.ndarray:
 class FrenetTrajectory(TypedDict):
     found: bool  # True iff a candidate passed every check and has at least two points on the course
     path: list[list[float]]  # [[x, y], ...] of the best candidate [m], one point per dt; path[0] is the current position
-    yaw: list[float]  # heading at each point [rad]
-    curvature: list[float]  # path curvature at each point [1/m]
+    yaw: list[float]  # heading at each point [rad]; at a standstill sample the direction the path arrives/leaves in
+    curvature: list[float]  # path curvature at each point [1/m]; at a standstill sample that of d_dd carried from the nearest moving sample
     speed: list[float]  # Cartesian speed at each point [m/s]
     accel: list[float]  # Cartesian tangential acceleration at each point [m/s^2]
     time: list[float]  # time of each point from now [s]
@@ -97,6 +97,7 @@ def frenet_optimal(
     k_lon: float = 1.0,
     sampling: str = "closed",
     collision_check: str = "segment",
+    standstill: str = "limit",
 ) -> FrenetTrajectory:
     """Sample quintic/quartic Frenet trajectories and return the cheapest feasible one.
 
@@ -159,6 +160,18 @@ def frenet_optimal(
             straight chord between consecutive samples comes within
             ``robot_radius`` of an obstacle; ``"upstream"`` tests the
             samples only.
+        standstill: How ``lateral_mode="high_speed"`` turns its time
+            polynomial into ``d_d``/``d_dd`` (and so yaw and curvature)
+            where ``ds/dt`` is zero, e.g. at the last sample of a stop or
+            the first one when setting off from rest. ``"limit"``
+            (default): ``d_d`` is the limit of ``(dd/dt) / (ds/dt)``, so
+            the heading is the direction the path arrives or leaves in,
+            and ``d_dd`` (which has no finite limit) is carried over from
+            the nearest moving sample; a candidate that slides sideways
+            without moving along the reference is rejected. ``"upstream"``
+            reproduces PythonRobotics' ``1 / (ds/dt + 1e-6)``, which
+            returns ``d_d = 0`` and noise for ``d_dd`` there (see the
+            SKILL.md gotcha). No effect in ``"low_speed"`` mode.
     """
     params = dict(
         target_speed=_finite(target_speed, "target_speed"), robot_radius=float(robot_radius),
@@ -169,7 +182,8 @@ def frenet_optimal(
         d_t_s=float(d_t_s), n_s_sample=int(n_s_sample), stop_s=_finite(stop_s, "stop_s"),
         d_s=float(d_s), n_stop_s_sample=int(n_stop_s_sample), k_j=float(k_j), k_t=float(k_t),
         k_s_dot=float(k_s_dot), k_d=float(k_d), k_s=float(k_s), k_lat=float(k_lat),
-        k_lon=float(k_lon), sampling=sampling, collision_check=collision_check)
+        k_lon=float(k_lon), sampling=sampling, collision_check=collision_check,
+        standstill=standstill)
     return _frenet.plan(reference, [s, speed, accel, d, d_d, d_dd],
                         [] if obstacles is None else obstacles, params)
 

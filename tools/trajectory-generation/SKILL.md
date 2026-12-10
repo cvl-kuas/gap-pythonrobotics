@@ -141,18 +141,52 @@ swarm = ctx.tool("trajectory-generation.particle_swarm", start=[-40, -40], goal=
   falls between two samples (`speed * dt` apart) when `robot_radius` is
   small. The chord still ignores the bulge of a curved path between
   samples (at most `curvature * (speed * dt)^2 / 8`); keep some margin in
-  `robot_radius`. To compare with upstream number for number pass both
-  `sampling="upstream"` and `collision_check="upstream"`.
+  `robot_radius`. To compare with upstream number for number pass
+  `sampling="upstream"`, `collision_check="upstream"` and
+  `standstill="upstream"`.
 - Ties in `frenet_optimal` cost go to the last candidate (as upstream):
   between two equally good swerves the one to the left (`+d`) wins.
   The path is cut where it runs past the end of the reference; `found`
   turns `False` with fewer than two points left.
-- `frenet_optimal` with `lateral_mode="high_speed"` computes `dd/ds` as
-  `(dd/dt) / (ds/dt)` (upstream's formula, regularised with `1e-6`), which
-  is 0/0 at a standstill: at the final, stopped sample of a
-  `merging_and_stopping` trajectory `d_d`, `d_dd`, `yaw` and `curvature` are
-  not reliable (yaw snaps to the reference heading). Use `"low_speed"`
-  near a stop.
+- **`frenet_optimal` at a standstill (`lateral_mode="high_speed"`).** There
+  `d` is a polynomial of time, so `dd/ds = (dd/dt) / (ds/dt)` is 0/0 where
+  the vehicle stands: the last sample of every `merging_and_stopping`
+  trajectory, the first one when setting off from rest. Upstream divides by
+  `ds/dt + 1e-6` and gets `d_d = 0` there (yaw snaps to the reference
+  heading, 0.13 rad away from the sample before on its demo course) and
+  rounding noise times `1e12` for `d_dd`; setting off from rest with
+  `d_d != 0` and `accel != 0` it rejects every candidate (curvature `1e11`),
+  and it accepts candidates that slide sideways without moving along the
+  reference. The default `standstill="limit"` returns at such a sample
+  (`|ds/dt| <= 1e-3` m/s):
+  - `d_d` and `yaw`: the limit of the direction of motion (the ratio of the
+    first time derivatives of `d` and `s` that do not vanish), so the
+    heading runs continuously into a stop and out of a start;
+  - `d_dd` and `curvature`: **not** a limit, because there is none. The
+    path of a time-polynomial stop really has curvature growing like
+    `1 / (time to stop)^2` (yaw rate stays finite while speed goes to
+    zero); samples that move report it truthfully and are checked against
+    `max_curvature`, so a finer `dt` sees more of it and rejects more
+    stopping candidates. The standstill sample repeats the `d_dd` of the
+    nearest moving sample (the one before, if any) and is checked with it.
+    Do not read the curvature at a stopped sample as a steering command;
+  - a trajectory that never moves has no direction of motion: it keeps the
+    `d_d`/`d_dd` (heading, curvature) of the state passed in;
+  - sideways motion at zero `ds/dt` is a singular Frenet state and counts
+    under `n_rejected_curvature`.
+
+  Setting off from rest with `accel=0`, the state's `d_d`/`d_dd` cannot
+  enter the plan at all (they are multiplied by the speed): index 0 then
+  shows the direction the path leaves in, not the `d_d` you passed.
+  `standstill="upstream"` reproduces upstream. For manoeuvres that start or
+  end at rest prefer `lateral_mode="low_speed"`, where `d` is a polynomial
+  of `s` and none of this arises.
+- `frenet_optimal` yaw, curvature and speed assume the reference spline's
+  parameter is arc length. It is the cumulative chord length of the
+  waypoints (as upstream), so with sparse waypoints on a bend they are off
+  (on upstream's demo course `|dr/ds|` is 0.75 to 1.24 and yaw differs from
+  the heading of the returned `path` by up to 0.06 rad). Pass waypoints a
+  metre or two apart.
 - `cartesian_to_frenet` trusts that the reference point is the foot of the
   perpendicular from the vehicle; it does not project for you.
 - **`eta3_trajectory` corrects two upstream errors by default.** Upstream's
