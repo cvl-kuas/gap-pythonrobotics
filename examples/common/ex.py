@@ -261,17 +261,26 @@ def write_mermaid(workflow_json: Path) -> Path:
 def embed_mermaid(readme: Path, name: str, workflow_json: Path) -> None:
     """Replace the block between ``<!-- mermaid:NAME -->`` and
     ``<!-- /mermaid:NAME -->`` in ``readme`` with the workflow's diagram, so
-    the README always shows the graph that was actually built and run."""
+    the README always shows the graph that was actually built and run.
+
+    The English version next to it (``README.en.md``) is updated the same
+    way when it exists and carries the markers."""
     readme = Path(readme)
-    text = readme.read_text(encoding="utf-8")
     start, end = f"<!-- mermaid:{name} -->", f"<!-- /mermaid:{name} -->"
-    if start not in text or end not in text:
-        raise ValueError(f"{readme} has no {start} ... {end} block")
-    head, rest = text.split(start, 1)
-    _, tail = rest.split(end, 1)
     block = f"{start}\n```mermaid\n{mermaid(workflow_json)}\n```\n{end}"
-    readme.write_text(head + block + tail, encoding="utf-8")
-    print(f"embedded graph '{name}' in {Path(readme).resolve().relative_to(REPO)}")
+    english = readme.with_name(readme.stem + ".en" + readme.suffix)
+    for path in (readme, english):
+        if path != readme and not path.exists():
+            continue
+        text = path.read_text(encoding="utf-8")
+        if start not in text or end not in text:
+            if path == readme:
+                raise ValueError(f"{readme} has no {start} ... {end} block")
+            continue
+        head, rest = text.split(start, 1)
+        _, tail = rest.split(end, 1)
+        path.write_text(head + block + tail, encoding="utf-8")
+        print(f"embedded graph '{name}' in {path.resolve().relative_to(REPO)}")
 
 
 # --------------------------------------------------------------------------

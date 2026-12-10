@@ -1,5 +1,7 @@
 # gap-pythonrobotics
 
+[English](README.en.md) | 日本語
+
 [PythonRobotics](https://github.com/AtsushiSakai/PythonRobotics) のアルゴリズムを、[GaP (Graph-as-Policy)](https://github.com/graph-robots/graph-as-policy) から使えるツール／スキルバンドルとして移植したスキルレジストリです。描画とデモ用の `main()` を取り除き、状態を持たない型付き関数（`@tool`）として公開しています。依存は numpy / scipy のみです（`path-tracking` と `dynamics-control` の MPC・凸最適化だけ cvxpy を使います）。
 
 ## 使い方

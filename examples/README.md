@@ -1,5 +1,7 @@
 # 動作例
 
+[English](README.en.md) | 日本語
+
 各バンドルのアルゴリズムの動作例と、それらを GaP のグラフとして組み立てる例です。図と動画はすべて、各フォルダの `make.py` が**登録済みのツールを実際に呼び出して**生成しています（作図用の作り物のデータはありません）。
 
 ```bash
@@ -33,6 +35,7 @@ python examples/grid-planning/make.py  # img/ と graph/ を作り直す
 ```
 examples/<bundle>/
 ├── README.md        解説（図・動画つき）
+├── README.en.md     同じ解説の英語版
 ├── make.py          図・動画・グラフを生成するスクリプト
 ├── img/             生成された PNG / GIF
 └── graph/           gap.builder で組んだグラフ（workflow.json と scripts/）
