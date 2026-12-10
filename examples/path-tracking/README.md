@@ -1,5 +1,7 @@
 # path-tracking の動作例
 
+[English](README.en.md) | 日本語
+
 経路追従・位置決め制御ツール 11 個の動作例です。図と動画はすべて [`make.py`](make.py) が登録済みツールを呼び出して生成したものです（`python examples/path-tracking/make.py`）。ツールの引数と注意点は [`tools/path-tracking/SKILL.md`](../../tools/path-tracking/SKILL.md) にあります。
 
 このバンドルのツールは「制御 1 周期ぶん」です。状態と参照経路を渡すと指令（`steer`/`accel` または `v`/`omega`）が返り、ツールは何も覚えていません。制御則の記憶（前回の目標点の番号など）は戻り値に入っているので、次の呼び出しにそのまま渡します。車両を動かすのは呼び出し側で、`make.py` では運動学的な二輪モデルを 1 周期ぶん積分しています。

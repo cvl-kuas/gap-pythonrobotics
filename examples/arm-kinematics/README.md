@@ -1,5 +1,7 @@
 # arm-kinematics の動作例
 
+[English](README.en.md) | 日本語
+
 シリアルアームの運動学ツール 8 個の動作例です。図と動画はすべて [`make.py`](make.py) が登録済みツールを呼び出して生成したものです（`python examples/arm-kinematics/make.py`）。ツールの引数と注意点は [`tools/arm-kinematics/SKILL.md`](../../tools/arm-kinematics/SKILL.md) にあります。
 
 アームはロボットモデルではなく引数で決まります。平面アームはリンク長のリスト、3 次元アームは DH 表（1 関節 1 行の `[theta, alpha, a, d]`）です。角度はラジアン、長さはメートルです。

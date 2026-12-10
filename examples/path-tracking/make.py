@@ -29,6 +29,7 @@ from gap.builder import Ref, Subgraph, Workflow  # noqa: E402
 
 IMG = ex.out_dir(__file__)
 README = HERE / "README.md"
+README_EN = HERE / "README.en.md"
 
 # One car for every path controller (each tool has its own upstream default
 # wheelbase, so the vehicle is always passed explicitly).
@@ -443,16 +444,17 @@ CGMRES_WHEELBASE = 0.25                 # the tools' default (a small robot)
 CGMRES_UPSTREAM = dict(gmres_update="upstream", steer_gradient="upstream", time_scale=10.0)
 
 
-def embed_block(name: str, text: str) -> None:
-    """Replace the README block between ``<!-- NAME -->`` and ``<!-- /NAME -->``
-    so numbers that depend on the tools are regenerated with the figures."""
+def embed_block(name: str, text: str, readme: Path = README) -> None:
+    """Replace the block between ``<!-- NAME -->`` and ``<!-- /NAME -->`` in
+    ``readme`` so numbers that depend on the tools are regenerated with the
+    figures."""
     start, end = f"<!-- {name} -->", f"<!-- /{name} -->"
-    body = README.read_text(encoding="utf-8")
+    body = readme.read_text(encoding="utf-8")
     if start not in body or end not in body:
-        raise ValueError(f"{README} has no {start} ... {end} block")
+        raise ValueError(f"{readme} has no {start} ... {end} block")
     head, rest = body.split(start, 1)
-    README.write_text(f"{head}{start}\n{text}\n{end}{rest.split(end, 1)[1]}", encoding="utf-8")
-    print(f"embedded block '{name}' in {README.relative_to(ex.REPO)}")
+    readme.write_text(f"{head}{start}\n{text}\n{end}{rest.split(end, 1)[1]}", encoding="utf-8")
+    print(f"embedded block '{name}' in {readme.relative_to(ex.REPO)}")
 
 
 def arrow(ax, pose, color, length=0.9, lw=1.5):
@@ -505,13 +507,21 @@ def cgmres():
     axes[2].set_title("solid: default, dashed: upstream (dotted: 0.1 m)")
     axes[2].legend(fontsize=6.5, loc="upper right", frameon=True)
     ex.savefig(fig, IMG / "cgmres.png")
-    for mode, label in (("default", "既定の引数"), ("upstream", "上流モード")):
+    # The table is the same in both READMEs; the sentences under it are not.
+    rows_en = list(rows)
+    for mode, label, label_en in (("default", "既定の引数", "Default arguments"),
+                                  ("upstream", "上流モード", "Upstream mode")):
         done = [run for run in runs[mode] if run["ok"]]
         errors = [run["position_error"] for run in done]
+        reached = sum(run["reached"] for run in runs[mode])
         rows += ["", f"{label}：{len(runs[mode])} 本のうち `ok: True` が {len(done)} 本、"
-                     f"`reached: True` が {sum(run['reached'] for run in runs[mode])} 本。"
+                     f"`reached: True` が {reached} 本。"
                      + (f"`ok: True` の走行の `position_error` は "
                         f"{min(errors):.3f}〜{max(errors):.3f} m。" if errors else "")]
+        rows_en += ["", f"{label_en}: of {len(runs[mode])} runs, {len(done)} returned `ok: True` "
+                        f"and {reached} returned `reached: True`."
+                        + (f" The `position_error` of the `ok: True` runs is "
+                           f"{min(errors):.3f} to {max(errors):.3f} m." if errors else "")]
 
     # The same closed loop through the step tool, keeping each prediction.
     state, solution, n = list(CGMRES_STARTS[0]), None, 700
@@ -536,7 +546,13 @@ def cgmres():
     rows += ["", f"`cgmres_nmpc` を {n} 回（{n * 0.01:.0f} 秒ぶん）呼んだ閉ループの状態と、"
                  f"`cgmres_simulate` の同じ時刻の行との差は最大 {gap:.1e}。"
                  f"この間に返った `recovery` の値：{', '.join(f'`{r}`' for r in seen)}。"]
+    rows_en += ["", f"The state of a closed loop that calls `cgmres_nmpc` {n} times "
+                    f"({n * 0.01:.0f} seconds) differs from `cgmres_simulate`'s row at the same "
+                    f"time by at most {gap:.1e}. The `recovery` values returned along the way: "
+                    f"{', '.join(f'`{r}`' for r in seen)}."]
     embed_block("cgmres:results", "\n".join(rows))
+    if README_EN.exists():
+        embed_block("cgmres:results", "\n".join(rows_en), README_EN)
 
     idx = ex.frame_indices(n, 50)
     fig, ax = plt.subplots(figsize=(5.2, 3.6))
