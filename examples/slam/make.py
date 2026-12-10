@@ -97,12 +97,12 @@ def run_ekf(controls, sightings, mode="textbook", keep=()):
     return np.array(poses), np.array(stds), kept, out
 
 
-def run_fastslam(version, controls, sightings, n_particles=100, keep=()):
+def run_fastslam(version, controls, sightings, n_particles=100, keep=(), **options):
     particles = ex.call("slam.init_particles", n_particles=n_particles)["particles"]
     poses, n_eff, kept, resampled = [], [], {}, 0
     for k, (u, z) in enumerate(zip(controls, sightings, strict=True)):
         out = ex.call(f"slam.fastslam{version}_step", particles=particles, u=u, observations=z,
-                      dt=DT, seed=1000 + k, **FAST_NOISE)
+                      dt=DT, seed=1000 + k, **FAST_NOISE, **options)
         particles = out["particles"]
         poses.append(out["pose"])
         n_eff.append(out["n_eff"])
@@ -112,19 +112,6 @@ def run_fastslam(version, controls, sightings, n_particles=100, keep=()):
                        np.array([lm for p in particles for lm in p["landmarks"] if lm is not None]),
                        [lm for lm in out["landmarks"] if lm is not None])
     return np.array(poses), np.array(n_eff), kept, out, resampled
-
-
-def reanchor(poses, first):
-    """Rigidly move a trajectory so that its first pose is ``first`` again
-    (slam.transform_points does the rotation and translation)."""
-    poses = np.asarray(poses)
-    dyaw = first[2] - poses[0, 2]
-    c, s = math.cos(dyaw), math.sin(dyaw)
-    rot = np.array([[c, -s], [s, c]])
-    t = np.asarray(first[:2]) - rot @ poses[0, :2]
-    xy = ex.call("slam.transform_points", points=poses[:, :2].tolist(), R=rot.tolist(),
-                 t=t.tolist())["points"]
-    return np.column_stack([np.array(xy), poses[:, 2] + dyaw])
 
 
 # --------------------------------------------------------------------------
@@ -140,13 +127,17 @@ def drive_all(steps=500, seed=0, frames=40, stride=20):
     for v in (1, 2):
         (run[f"fs{v}"], run[f"fs{v}_neff"], run[f"fs{v}_kept"], run[f"fs{v}_out"],
          run[f"fs{v}_resampled"]) = run_fastslam(v, controls, sightings, keep=set(idx))
-    # Graph SLAM is a batch smoother: every 20th pose (2 s) of the recorded drive.
+    # FastSLAM 2.0 again with the textbook proposal.
+    run["fs2m"], run["fs2m_neff"], _, run["fs2m_out"], run["fs2m_resampled"] = run_fastslam(
+        2, controls, sightings, proposal_covariance="motion")
+    # Graph SLAM is a batch smoother: every 20th pose (2 s) of the recorded drive,
+    # with the default soft anchor and with the first pose held fixed.
     sub = list(range(0, steps, stride))
-    g = ex.call("slam.graph_slam", poses=dead[sub].tolist(),
-                observations=[sightings[i] for i in sub])
-    run["sub"], run["graph_out"] = sub, g
-    run["graph"] = np.array(g["poses"])
-    run["graph_anchored"] = reanchor(g["poses"], dead[sub[0]])
+    run["sub"] = sub
+    for anchor in ("soft", "fixed"):
+        g = ex.call("slam.graph_slam", poses=dead[sub].tolist(),
+                    observations=[sightings[i] for i in sub], anchor=anchor)
+        run[f"graph_{anchor}_out"], run[f"graph_{anchor}"] = g, np.array(g["poses"])
     return run
 
 
@@ -241,12 +232,13 @@ def fig_comparison(run):
     ax.plot(run["ekf"][:, 0], run["ekf"][:, 1], color=ex.BLUE, lw=1.2)
     ax.plot(run["fs1"][:, 0], run["fs1"][:, 1], color=ex.RED, lw=1.2)
     ax.plot(run["fs2"][:, 0], run["fs2"][:, 1], color=ex.PURPLE, lw=1.2, ls="--")
+    ax.plot(run["fs2m"][:, 0], run["fs2m"][:, 1], color="#56B4E9", lw=1.2)
     ax.plot(*ex.xy(run["ekf_out"]["landmarks"]), "x", color=ex.BLUE, ms=8, mew=2,
             label="map: ekf_slam_step")
     ax.plot(*ex.xy([m for m in run["fs1_out"]["landmarks"] if m]), "+", color=ex.RED, ms=10, mew=2,
             label="map: fastslam1_step")
-    ax.plot(*ex.xy([m for m in run["fs2_out"]["landmarks"] if m]), "1", color=ex.PURPLE, ms=10,
-            mew=2, label="map: fastslam2_step")
+    ax.plot(*ex.xy([m for m in run["fs2m_out"]["landmarks"] if m]), "1", color="#56B4E9", ms=10,
+            mew=2, label='map: fastslam2_step, "motion"')
     ax.set_title("one drive, 50 s (pose colours as on the right)")
     ax.legend(loc="lower left", fontsize=7, frameon=True, ncol=2)
 
@@ -255,17 +247,18 @@ def fig_comparison(run):
             label=f"dead reckoning (RMSE {rmse(dead, truth):.2f} m)")
     for key, name, color, ls in (("ekf", "ekf_slam_step", ex.BLUE, "-"),
                                  ("fs1", "fastslam1_step", ex.RED, "-"),
-                                 ("fs2", "fastslam2_step", ex.PURPLE, "--")):
+                                 ("fs2", "fastslam2_step (default)", ex.PURPLE, "--"),
+                                 ("fs2m", 'fastslam2_step, "motion"', "#56B4E9", "-")):
         ax.plot(t, err(run[key], truth), color=color, ls=ls, lw=1.2,
                 label=f"{name} (RMSE {rmse(run[key], truth):.2f} m)")
     ts = t[sub]
-    ax.plot(ts, err(run["graph"], truth[sub]), "o:", color=ex.GREY, ms=4, lw=1,
-            label=f"graph_slam, as returned (RMSE {rmse(run['graph'], truth[sub]):.2f} m)")
-    ax.plot(ts, err(run["graph_anchored"], truth[sub]), "o-", color=ex.GREEN, ms=4, lw=1,
-            label=f"graph_slam, first pose re-anchored (RMSE "
-                  f"{rmse(run['graph_anchored'], truth[sub]):.2f} m)")
+    ax.plot(ts, err(run["graph_soft"], truth[sub]), "o:", color=ex.GREY, ms=4, lw=1,
+            label=f"graph_slam (default) (RMSE {rmse(run['graph_soft'], truth[sub]):.2f} m)")
+    ax.plot(ts, err(run["graph_fixed"], truth[sub]), "o-", color=ex.GREEN, ms=4, lw=1,
+            label=f'graph_slam, anchor="fixed" (RMSE '
+                  f"{rmse(run['graph_fixed'], truth[sub]):.2f} m)")
     ax.set_yscale("log")
-    ax.set_ylim(0.005, 60)
+    ax.set_ylim(0.002, 60)
     ax.set_xlabel("time [s]")
     ax.set_ylabel("position error [m]")
     ax.set_title("position error over time (log scale)")
@@ -278,41 +271,75 @@ def fig_comparison(run):
     print(f"  dead reckoning RMSE {rmse(dead, truth):.3f} m")
     print(f"  ekf_slam_step RMSE {rmse(run['ekf'], truth):.3f} m, {run['ekf_out']['n_landmarks']} "
           f"landmarks, worst landmark {map_error(run['ekf_out']['landmarks']):.2f} m")
-    for v in (1, 2):
+    for v in ("1", "2", "2m"):
         marks = [m for m in run[f"fs{v}_out"]["landmarks"] if m]
-        print(f"  fastslam{v}_step RMSE {rmse(run[f'fs{v}'], truth):.3f} m, worst landmark "
+        print(f"  fastslam {v} RMSE {rmse(run[f'fs{v}'], truth):.3f} m, worst landmark "
               f"{map_error(marks):.2f} m, resampled on {run[f'fs{v}_resampled']} steps, "
               f"mean n_eff {run[f'fs{v}_neff'].mean():.1f}")
 
 
+def fig_fastslam_proposal(seeds=8, steps=300, n_particles=30):
+    """FastSLAM 1.0 against 2.0 with either proposal, on the same seeded drives."""
+    variants = [("fastslam1_step", 1, {}, ex.RED),
+                ('fastslam2_step, "upstream" (default)', 2, {}, ex.PURPLE),
+                ('fastslam2_step, "motion"', 2, {"proposal_covariance": "motion"}, "#56B4E9")]
+    scores = {name: [] for name, *_ in variants}
+    for seed in range(seeds):
+        truth, _, controls, sightings = simulate(steps, seed)
+        for name, version, options, _ in variants:
+            est = run_fastslam(version, controls, sightings, n_particles, **options)[0]
+            scores[name].append(rmse(est, truth))
+    fig, ax = plt.subplots(figsize=(7.5, 3.8))
+    xs = np.arange(seeds)
+    for off, (name, _, _, color) in zip((-0.27, 0.0, 0.27), variants, strict=True):
+        vals = np.array(scores[name])
+        ax.bar(xs + off, vals, 0.26, color=color, label=f"{name}: mean {vals.mean():.2f} m")
+        print(f"  {name}: mean {vals.mean():.3f} m, median {np.median(vals):.3f} m, per seed "
+              f"{np.round(vals, 2).tolist()}")
+    best = np.argmin([scores[name] for name, *_ in variants], axis=0)
+    print("  best variant per seed:", best.tolist())
+    ax.set_xticks(xs, [f"seed {i}" for i in xs])
+    ax.grid(axis="x", visible=False)
+    ax.set_ylabel("position RMSE [m]")
+    ax.set_title(f"{seeds} drives of {steps} steps, {n_particles} particles")
+    ax.set_ylim(0, 1.0)
+    ax.legend(fontsize=7, frameon=True)
+    ex.savefig(fig, IMG / "fastslam_proposal.png")
+
+
 def fig_graph_slam(run):
-    truth, dead, sub, g = run["truth"], run["dead"], run["sub"], run["graph_out"]
-    raw, anchored = run["graph"], run["graph_anchored"]
-    drift = math.degrees(raw[0, 2] - dead[sub[0], 2])
-    print(f"  graph_slam: {len(sub)} poses, {g['n_edges']} edges, {g['iterations']} iterations, "
-          f"converged={g['converged']}, cost {g['cost_history'][0]:.0f} -> {g['final_cost']:.0f}; "
-          f"RMSE dead {rmse(dead[sub], truth[sub]):.3f}, returned {rmse(raw, truth[sub]):.3f}, "
-          f"re-anchored {rmse(anchored, truth[sub]):.3f}; first pose yaw moved {drift:.1f} deg, "
-          f"position moved {math.dist(raw[0, :2], dead[sub[0], :2]):.3f} m")
+    truth, dead, sub = run["truth"], run["dead"], run["sub"]
     fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.4), gridspec_kw={"width_ratios": [1.2, 1]})
     ax = axes[0]
     ax.plot(LANDMARKS[:, 0], LANDMARKS[:, 1], "*", color="black", ms=10, label="true landmark")
     ax.plot(truth[sub, 0], truth[sub, 1], "o-", color="black", ms=3, lw=1.5, label="ground truth")
     ax.plot(dead[sub, 0], dead[sub, 1], "o-", color=ex.ORANGE, ms=3, lw=1.2,
             label=f"input: dead reckoning ({rmse(dead[sub], truth[sub]):.2f} m)")
-    ax.plot(raw[:, 0], raw[:, 1], "o:", color=ex.GREY, ms=3, lw=1.2,
-            label=f"graph_slam, as returned ({rmse(raw, truth[sub]):.2f} m)")
-    ax.plot(anchored[:, 0], anchored[:, 1], "o-", color=ex.GREEN, ms=3, lw=1.2,
-            label=f"first pose re-anchored ({rmse(anchored, truth[sub]):.2f} m)")
-    ex.equal(ax, f"graph_slam: {len(sub)} poses, {g['n_edges']} edges (position RMSE in legend)")
+    for anchor, color, ls in (("soft", ex.GREY, ":"), ("fixed", ex.GREEN, "-")):
+        g, poses = run[f"graph_{anchor}_out"], run[f"graph_{anchor}"]
+        drift = math.degrees(poses[0, 2] - dead[sub[0], 2])
+        print(f"  graph_slam anchor={anchor}: {len(sub)} poses, {g['n_edges']} edges, "
+              f"{g['iterations']} iterations, converged={g['converged']}, cost "
+              f"{g['cost_history'][0]:.0f} -> {g['final_cost']:.0f}; RMSE "
+              f"{rmse(poses, truth[sub]):.3f} (dead {rmse(dead[sub], truth[sub]):.3f}); first "
+              f"pose yaw moved {drift:.2f} deg, position "
+              f"{math.dist(poses[0, :2], dead[sub[0], :2]):.4f} m")
+        ax.plot(poses[:, 0], poses[:, 1], "o", ls=ls, color=color, ms=3, lw=1.2,
+                label=f'anchor="{anchor}"{" (default)" if anchor == "soft" else ""}: '
+                      f"{rmse(poses, truth[sub]):.2f} m, first yaw moved {drift:.1f} deg")
+        axes[1].plot(range(len(g["cost_history"])), g["cost_history"], "o", ls=ls, color=color,
+                     label=f'anchor="{anchor}": {g["iterations"]} iterations, '
+                           f'converged={g["converged"]}')
+    n_edges = run["graph_soft_out"]["n_edges"]
+    ex.equal(ax, f"graph_slam: {len(sub)} poses, {n_edges} edges (position RMSE in legend)")
     ax.set_ylim(ax.get_ylim()[0] - 9.0, ax.get_ylim()[1])
     ax.legend(loc="lower left", fontsize=7, frameon=True)
     ax = axes[1]
-    ax.plot(range(len(g["cost_history"])), g["cost_history"], "o-", color=ex.BLUE)
     ax.set_yscale("log")
     ax.set_xlabel("Gauss-Newton iteration")
     ax.set_ylabel("cost before the update")
-    ax.set_title(f"cost_history: converged={g['converged']} after {g['iterations']} iterations")
+    ax.set_title("cost_history")
+    ax.legend(fontsize=7, frameon=True)
     ex.savefig(fig, IMG / "graph_slam.png")
 
 
@@ -626,6 +653,7 @@ if __name__ == "__main__":
     fig_graph_slam(run)
     anim_ekf_slam(run)
     anim_fastslam(run)
+    fig_fastslam_proposal()
     fig_covariance_prediction()
     icp_examples()
     fig_icp_basin()
