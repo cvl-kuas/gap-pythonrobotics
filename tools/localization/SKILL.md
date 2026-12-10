@@ -156,9 +156,13 @@ b = ctx.tool(
 - `ekf_step(jacobian="exact")` is the default: the Jacobian has no velocity
   column, because the predicted state does not depend on the previous
   velocity estimate. PythonRobotics differentiates as if the velocity were
-  carried over; `jacobian="upstream"` reproduces its numbers. Over 60
-  seeded 500-step runs with upstream's noise levels the exact form had the
-  lower position RMSE in every run (0.47 m against 0.59 m).
+  carried over; `jacobian="upstream"` reproduces its numbers. When the
+  GPS noise matches `R` (1 m with the defaults) the exact form had the lower
+  position RMSE in every one of 60 seeded 500-step runs (0.47 m against
+  0.59 m). The upstream form reports a larger `P`, so it trusts the GPS
+  more: with a GPS better than `R` says it can come out ahead (0.26 m
+  against 0.32 m at 0.25 m GPS noise over 20 runs). Set `R` to the real
+  sensor noise rather than choosing the Jacobian for that effect.
 - `ukf_step` / `ckf_step` take a matrix square root of `P`; a `P` that is
   not positive semi-definite raises `ValueError`.
 - `ckf_step` uses upstream's cubature rule on this bundle's unicycle/GPS

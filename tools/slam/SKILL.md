@@ -79,8 +79,10 @@ g = ctx.tool("slam.graph_slam",
   landmarks.
 - `fastslam1_step` / `fastslam2_step`: online SLAM with *identified*
   landmarks (fiducials, RFID, tracked objects) and strongly non-Gaussian or
-  noisy odometry. `fastslam2_step` keeps particles closer to the
-  observations and needs fewer of them.
+  noisy odometry. `fastslam2_step` proposes poses from the
+  observations as well as the odometry; whether that beats `fastslam1_step`
+  at a given particle count depends on the run and on
+  `proposal_covariance` (see Gotchas).
 - `graph_slam`: offline smoothing of a whole recorded trajectory from
   identified landmark sightings.
 
@@ -105,7 +107,13 @@ g = ctx.tool("slam.graph_slam",
 - **Not converged is a clean exit.** `icp_matching` and `graph_slam` return
   `converged: False` and a `reason` (iteration limit, growing residual,
   degenerate or disconnected input) together with the best estimate so far;
-  check the flag before using the result. Malformed shapes, non-finite
+  check the flag before using the result. For `icp_matching` the flag only
+  says the iteration settled, not that the alignment is right: from a poor
+  initial guess (rotations beyond roughly 30 deg between 2D scans) it can
+  settle on a wrong match with `converged: True`, and a good match can end
+  with "residual increased". Judge the match by `error / n_points` against
+  the sensor noise, and restart from other initial headings when it is
+  large. Malformed shapes, non-finite
   values and non-positive `dt` raise `ValueError`.
 - **Bearings are relative to the robot heading**, in radians, and
   observations belong to the pose *after* applying `u` for `dt`.
